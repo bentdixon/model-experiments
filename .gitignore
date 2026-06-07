@@ -1,0 +1,16 @@
+# Secrets / local config
+.env
+
+# SSH keys that ended up in the working tree
+y
+y.pub
+
+# Patient-derived embedding caches
+meanpool_embeddings_cache/
+utterance_embeddings_cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/

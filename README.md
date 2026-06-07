@@ -1,0 +1,11 @@
+# Introduction
+
+Language can be used a biomarker for early detection of psychiatric illnesses, but methods for capturing linguistic signal are still in their infancy. `model-experiments` contains experiments for utilizing language as a biomarker, specifically predicting Clinical High Risk - Psychosis (shorthand: CHR) versus Community Control (CC) status. 
+
+### Language models with classifier heads
+
+Language models already have robust internal representations of language that can be utilized for downstream classification tasks. Loosely inspired by these papers, but with significant adaptions to accomodate language data and psychosis-risk dataset:
+
+[Human whole epigenome modelling for clinical applications with Pleiades (2025)](https://www.biorxiv.org/content/10.1101/2025.07.16.665231v1.full.pdf)
+
+[Using Interpretability to Identify a Novel Calss of Alzheimer's Biomarkers (2026)](https://www.goodfire.ai/research/interpretability-for-alzheimers-detection#)

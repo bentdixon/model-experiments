@@ -1,0 +1,553 @@
+"""
+Shared train / split / threshold / metrics / reporting utilities for the
+Gemma CHR-vs-HC classifiers.
+
+Every classifier script (mean-pool, attention-pool, multi-head attention-pool)
+differs only in (a) how a patient is featurized — one dense vector vs a ragged
+set of per-utterance vectors — and (b) the head architecture. Everything else
+(seeding, the frozen embedder, the stratified split, the training loop, the
+threshold tuning, the metrics, the reporting and the saved artifacts) is
+identical and lives here so the three stay consistent and future scripts can
+reuse it.
+
+Unified head contract
+---------------------
+A head takes ONE patient's features and returns a ``(1,)`` logit:
+  - dense models pass a ``(d,)`` vector,
+  - ragged models pass an ``(n_i, d)`` matrix.
+This single contract lets one training/eval loop serve all variants. The
+per-patient feature collection is either a ``(N, d)`` tensor (indexed row-wise)
+or a Python list of tensors; both index as ``feats[i]``.
+"""
+import os
+import json
+import random
+import hashlib
+from typing import List, Tuple, Union
+
+import numpy as np
+import torch
+import torch.nn as nn
+from transformers import AutoTokenizer, AutoModel
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    roc_auc_score,
+    accuracy_score,
+    average_precision_score,
+    precision_recall_fscore_support,
+    f1_score,
+)
+
+import matplotlib
+matplotlib.use("Agg")  # headless: no display on the GPU cluster
+import matplotlib.pyplot as plt
+
+# A per-patient feature collection: a dense (N, d) tensor or a ragged list.
+Feats = Union[torch.Tensor, List[torch.Tensor]]
+
+
+# ----------------------------------------------------------------------
+# Reproducibility
+# ----------------------------------------------------------------------
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+# ----------------------------------------------------------------------
+# Transcript source fingerprint (for cache invalidation)
+# ----------------------------------------------------------------------
+def dir_fingerprint(transcript_dir: str) -> str:
+    """
+    Hash of the transcript source: the directory path plus a sorted listing of
+    (relative filename, size) for every file under it. Changes if the directory
+    path changes, or if files are added/removed/renamed/resized. Does NOT detect
+    an edit that leaves a filename and byte-size unchanged.
+    """
+    entries = [transcript_dir]
+    for root, _, files in os.walk(transcript_dir):
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, transcript_dir)
+            entries.append(f"{rel}:{os.path.getsize(full)}")
+    blob = "\n".join(sorted(entries)).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
+# ----------------------------------------------------------------------
+# Frozen Gemma embedder
+# ----------------------------------------------------------------------
+class GemmaEmbedder:
+    """
+    Frozen Gemma base model. Turns a list of strings into one vector each via
+    masked mean-pooling over each string's real (non-padding) tokens.
+
+    The same method serves both featurizations: the mean-pool model passes one
+    joined string per patient (so the whole batch is the cohort), the attention
+    models pass one patient's utterances at a time.
+    """
+
+    def __init__(self, model_id: str, device: str, max_length: int):
+        self.device = device
+        self.max_length = max_length
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model = AutoModel.from_pretrained(model_id, dtype="auto").to(device)
+        self.model.eval()
+        for p in self.model.parameters():
+            p.requires_grad = False
+
+    @property
+    def hidden_size(self) -> int:
+        return self.model.config.hidden_size
+
+    @torch.no_grad()
+    def _embed_batch(self, texts: List[str]) -> torch.Tensor:
+        enc = self.tokenizer(
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=self.max_length,
+        ).to(self.device)
+
+        out = self.model(**enc)
+        last = out.last_hidden_state                              # (B, seq, d)
+        mask = enc["attention_mask"].unsqueeze(-1).to(last.dtype) # (B, seq, 1)
+        summed = (last * mask).sum(dim=1)                         # (B, d)
+        counts = mask.sum(dim=1).clamp(min=1)                     # (B, 1)
+        return (summed / counts).float().cpu()
+
+    @torch.no_grad()
+    def embed(self, texts: List[str], batch_size: int) -> torch.Tensor:
+        """
+        Embed a list of strings. Length-sorted internally to keep padding (and
+        therefore memory) roughly flat across batches, then restored to original
+        order. Returns (len(texts), hidden_size) float32 on CPU.
+        """
+        n = len(texts)
+        if n == 0:
+            return torch.empty(0, self.hidden_size)
+        lengths = [
+            len(self.tokenizer(t, truncation=True, max_length=self.max_length)["input_ids"])
+            for t in texts
+        ]
+        order = sorted(range(n), key=lambda i: lengths[i])
+        inv = [0] * n
+        for new_pos, old_idx in enumerate(order):
+            inv[old_idx] = new_pos
+
+        sorted_texts = [texts[i] for i in order]
+        chunks = []
+        for i in range(0, n, batch_size):
+            chunks.append(self._embed_batch(sorted_texts[i : i + batch_size]))
+        emb = torch.cat(chunks, dim=0)
+        return emb[inv].contiguous()
+
+
+# ----------------------------------------------------------------------
+# Splitting
+# ----------------------------------------------------------------------
+def stratified_split(
+    y: np.ndarray, test_size: float, seed: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Stratified + shuffled split over sample indices. stratify=y keeps the
+    CHR/HC ratio matched across train and test; the same seed gives the same
+    split across all scripts so their results are comparable.
+    Returns (train_idx, test_idx).
+    """
+    idx = np.arange(len(y))
+    return train_test_split(
+        idx, test_size=test_size, stratify=y, shuffle=True, random_state=seed
+    )
+
+
+def take(feats: Feats, idx: np.ndarray) -> Feats:
+    """Select a subset of patients, preserving the dense-tensor / ragged-list type."""
+    if isinstance(feats, torch.Tensor):
+        return feats[idx]
+    return [feats[i] for i in idx]
+
+
+# ----------------------------------------------------------------------
+# Train / eval
+# ----------------------------------------------------------------------
+def _forward_logits(head: nn.Module, feats: Feats, device: str) -> torch.Tensor:
+    """Run the head over every patient (eval, no grad). Returns (N,) logits on device."""
+    head.eval()
+    logits = []
+    with torch.no_grad():
+        for i in range(len(feats)):
+            logits.append(head(feats[i].to(device)).reshape(()))
+    if not logits:
+        return torch.empty(0, device=device)
+    return torch.stack(logits)
+
+
+def _eval_split(
+    head: nn.Module,
+    feats: Feats,
+    y: np.ndarray,
+    loss_fn: nn.Module,
+    device: str,
+) -> Tuple[float, float]:
+    """Loss (under loss_fn) and accuracy at the fixed 0.5 cutoff for one split."""
+    logits = _forward_logits(head, feats, device)
+    y_t = torch.tensor(np.asarray(y, dtype=np.float32), device=device)
+    loss = float(loss_fn(logits, y_t).item())
+    probs = torch.sigmoid(logits).cpu().numpy()
+    acc = float(((probs >= 0.5).astype(int) == np.asarray(y).astype(int)).mean())
+    return loss, acc
+
+
+def train_head(
+    head: nn.Module,
+    train_feats: Feats,
+    y_train: np.ndarray,
+    test_feats: Feats,
+    y_test: np.ndarray,
+    device: str,
+    *,
+    epochs: int,
+    lr: float,
+    accum_steps: int,
+    use_class_weight: bool = True,
+) -> dict:
+    """
+    Train a head with one patient per step and gradient accumulation every
+    ``accum_steps`` patients (flushing any remainder at the epoch end), which
+    simulates a batch of that size. With ``use_class_weight`` the loss uses
+    ``pos_weight = #HC / #CHR`` (computed from y_train) so the majority class
+    stops dominating.
+
+    After every epoch the TRAIN and TEST splits are evaluated with no gradient
+    (monitoring only — never used for model selection or early stopping) so the
+    returned history can be plotted as loss/accuracy vs epoch.
+
+    Returns history:
+      {"epoch", "train_loss", "test_loss", "train_acc", "test_acc"} (lists).
+    """
+    head.to(device)
+    optim = torch.optim.AdamW(head.parameters(), lr=lr)
+
+    if use_class_weight:
+        n_pos = float((np.asarray(y_train) == 1).sum())
+        n_neg = float((np.asarray(y_train) == 0).sum())
+        pos_weight = torch.tensor([n_neg / max(n_pos, 1.0)], device=device)
+    else:
+        pos_weight = None
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+    n = len(train_feats)
+    idx = list(range(n))
+    history = {
+        "epoch": [], "train_loss": [], "test_loss": [],
+        "train_acc": [], "test_acc": [],
+    }
+
+    for epoch in range(epochs):
+        head.train()
+        random.shuffle(idx)
+        optim.zero_grad()
+        for step, i in enumerate(idx):
+            feat = train_feats[i].to(device)
+            yi = torch.tensor([float(y_train[i])], device=device)
+            logit = head(feat)                                   # (1,)
+            # divide by accum_steps so accumulated grads average (not sum) over
+            # the simulated batch, keeping the effective LR independent of it
+            loss = loss_fn(logit, yi) / accum_steps
+            loss.backward()
+            if (step + 1) % accum_steps == 0 or (step + 1) == n:
+                optim.step()
+                optim.zero_grad()
+
+        tr_loss, tr_acc = _eval_split(head, train_feats, y_train, loss_fn, device)
+        te_loss, te_acc = _eval_split(head, test_feats, y_test, loss_fn, device)
+        history["epoch"].append(epoch + 1)
+        history["train_loss"].append(tr_loss)
+        history["test_loss"].append(te_loss)
+        history["train_acc"].append(tr_acc)
+        history["test_acc"].append(te_acc)
+        print(
+            f"epoch {epoch + 1:02d}/{epochs}  "
+            f"train_loss={tr_loss:.4f} test_loss={te_loss:.4f}  "
+            f"train_acc={tr_acc:.3f} test_acc={te_acc:.3f}"
+        )
+
+    return history
+
+
+@torch.no_grad()
+def predict_probs(head: nn.Module, feats: Feats, device: str) -> np.ndarray:
+    """P(CHR) per patient."""
+    return torch.sigmoid(_forward_logits(head, feats, device)).cpu().numpy()
+
+
+# ----------------------------------------------------------------------
+# Threshold tuning
+# ----------------------------------------------------------------------
+def select_threshold(
+    probs: np.ndarray,
+    y: np.ndarray,
+    criterion: str,
+    hc_recall_floor: float = 0.50,
+) -> float:
+    """
+    Derive a decision threshold from probabilities and labels. Call this on the
+    TRAIN set only, then freeze the returned value for test evaluation.
+
+    probs: P(CHR) per sample.  y: 0=HC, 1=CHR.
+    Returns a scalar threshold t; predict CHR when P(CHR) >= t.
+
+    Criteria:
+      "f1"               max CHR F1.
+      "youden"           max (TPR - FPR), i.e. CHR recall + HC recall - 1.
+      "chr_recall_floor" max CHR recall subject to HC recall >= floor; among
+                         thresholds meeting the floor, the lowest t (most CHR
+                         caught). Falls back to the floor-maximizing t if none
+                         meet it.
+    """
+    candidates = np.linspace(0.01, 0.99, 99)
+    chr_true = (y == 1)
+    hc_true = (y == 0)
+
+    def chr_recall(t):
+        return ((probs >= t) & chr_true).sum() / max(chr_true.sum(), 1)
+
+    def hc_recall(t):
+        return ((probs < t) & hc_true).sum() / max(hc_true.sum(), 1)
+
+    if criterion == "f1":
+        scores = [f1_score(y, (probs >= t).astype(int), zero_division=0) for t in candidates]
+        return float(candidates[int(np.argmax(scores))])
+
+    if criterion == "youden":
+        scores = [chr_recall(t) + hc_recall(t) - 1.0 for t in candidates]
+        return float(candidates[int(np.argmax(scores))])
+
+    if criterion == "chr_recall_floor":
+        meeting = [t for t in candidates if hc_recall(t) >= hc_recall_floor]
+        if meeting:
+            return float(min(meeting))
+        return float(candidates[int(np.argmax([hc_recall(t) for t in candidates]))])
+
+    raise ValueError(f"unknown THRESHOLD_CRITERION: {criterion}")
+
+
+# ----------------------------------------------------------------------
+# Metrics
+# ----------------------------------------------------------------------
+def compute_metrics(probs: np.ndarray, y: np.ndarray, threshold: float) -> dict:
+    """
+    probs are P(label==1) = P(CHR). Threshold-free metrics (AUROC, both AUPRCs)
+    ignore `threshold`; the P/R/F1 rows use it.
+
+    AUPRC is reported for BOTH classes, each against its own prevalence baseline:
+      - CHR-AUPRC is the clinical target (detecting clinical high risk).
+      - HC-AUPRC is the honesty check: HC is the minority, so this collapses if
+        the model defaults to the CHR majority. High CHR-AUPRC with near-baseline
+        HC-AUPRC means the model is riding the class prior, not discriminating.
+    """
+    y = np.asarray(y).astype(int)
+    preds = (probs >= threshold).astype(int)
+
+    auprc_chr = average_precision_score((y == 1).astype(int), probs)
+    auprc_hc = average_precision_score((y == 0).astype(int), 1.0 - probs)
+
+    prec, rec, f1, support = precision_recall_fscore_support(
+        y, preds, labels=[0, 1], zero_division=0
+    )
+
+    return {
+        "threshold": float(threshold),
+        "accuracy": float(accuracy_score(y, preds)),
+        "auroc": float(roc_auc_score(y, probs)),
+        "auprc": {
+            "CHR": {"score": float(auprc_chr), "baseline": float((y == 1).mean())},
+            "HC": {"score": float(auprc_hc), "baseline": float((y == 0).mean())},
+        },
+        "per_class": {
+            "HC": {"precision": float(prec[0]), "recall": float(rec[0]),
+                   "f1": float(f1[0]), "n": int(support[0])},
+            "CHR": {"precision": float(prec[1]), "recall": float(rec[1]),
+                    "f1": float(f1[1]), "n": int(support[1])},
+        },
+    }
+
+
+# ----------------------------------------------------------------------
+# Reporting
+# ----------------------------------------------------------------------
+def format_report(m_default: dict, m_tuned: dict, n: int, criterion: str) -> str:
+    """
+    Human-readable test report. Threshold-free metrics (AUROC, both AUPRCs) are
+    printed once; the per-class P/R/F1 block is shown for both the default 0.5
+    cutoff and the train-tuned threshold.
+    """
+    lines = []
+    lines.append("=" * 56)
+    lines.append(f"TEST METRICS  (n={n})")
+    lines.append("=" * 56)
+    lines.append(f"AUROC      {m_default['auroc']:.3f}   (threshold-free)")
+    for cls in ("CHR", "HC"):
+        a = m_default["auprc"][cls]
+        note = "(clinical target)" if cls == "CHR" else "(honesty check)"
+        lines.append(
+            f"AUPRC {cls:>3}  {a['score']:.3f}   [baseline {a['baseline']:.3f}]  {note}"
+        )
+    lines.append("-" * 56)
+
+    for tag, m in (
+        ("threshold = 0.500 (default)", m_default),
+        (f"threshold = {m_tuned['threshold']:.3f} (tuned: {criterion})", m_tuned),
+    ):
+        lines.append(tag)
+        lines.append(f"  accuracy {m['accuracy']:.3f}")
+        for cls in ("CHR", "HC"):
+            c = m["per_class"][cls]
+            lines.append(
+                f"  {cls:>3}  P={c['precision']:.3f}  R={c['recall']:.3f}  "
+                f"F1={c['f1']:.3f}  (n={c['n']})"
+            )
+        lines.append("-" * 56)
+    lines.append("=" * 56)
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------
+# Plotting
+# ----------------------------------------------------------------------
+def plot_loss(history: dict, out_path: str) -> None:
+    """Train vs test loss over epochs."""
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(history["epoch"], history["train_loss"], label="train")
+    ax.plot(history["epoch"], history["test_loss"], label="test")
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("BCE loss (class-weighted)")
+    ax.set_title("Training / test loss over epochs")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+def plot_accuracy(history: dict, out_path: str) -> None:
+    """Train vs test accuracy (at the 0.5 cutoff) over epochs."""
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(history["epoch"], history["train_acc"], label="train")
+    ax.plot(history["epoch"], history["test_acc"], label="test")
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("accuracy @ 0.5")
+    ax.set_ylim(0.0, 1.0)
+    ax.set_title("Training / test accuracy over epochs")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+def plot_metrics_bar(m_default: dict, m_tuned: dict, out_path: str) -> None:
+    """
+    Final test-set performance. Threshold-free bars (AUROC, both AUPRCs with
+    their prevalence baselines) plus per-class F1 / recall at the tuned cutoff.
+    """
+    labels = [
+        "AUROC", "AUPRC\nCHR", "AUPRC\nHC",
+        "acc", "F1\nCHR", "F1\nHC", "recall\nCHR", "recall\nHC",
+    ]
+    values = [
+        m_default["auroc"],
+        m_default["auprc"]["CHR"]["score"],
+        m_default["auprc"]["HC"]["score"],
+        m_tuned["accuracy"],
+        m_tuned["per_class"]["CHR"]["f1"],
+        m_tuned["per_class"]["HC"]["f1"],
+        m_tuned["per_class"]["CHR"]["recall"],
+        m_tuned["per_class"]["HC"]["recall"],
+    ]
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    x = np.arange(len(labels))
+    bars = ax.bar(x, values, color="#4c72b0")
+
+    # prevalence baselines for the two AUPRC bars, for honest reading
+    for i, cls in ((1, "CHR"), (2, "HC")):
+        base = m_default["auprc"][cls]["baseline"]
+        ax.hlines(base, x[i] - 0.4, x[i] + 0.4, color="crimson",
+                  linestyles="dashed", linewidth=1.5)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_ylabel("score")
+    ax.set_title(
+        f"Test performance  (tuned threshold = {m_tuned['threshold']:.3f}; "
+        "dashed = AUPRC baseline)"
+    )
+    for rect, v in zip(bars, values):
+        ax.text(rect.get_x() + rect.get_width() / 2, v + 0.02,
+                f"{v:.2f}", ha="center", va="bottom", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------
+# Saving
+# ----------------------------------------------------------------------
+def _json_default(o):
+    if isinstance(o, np.floating):
+        return float(o)
+    if isinstance(o, np.integer):
+        return int(o)
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    raise TypeError(f"not JSON-serializable: {type(o)}")
+
+
+def save_results(
+    out_dir: str,
+    *,
+    model_name: str,
+    config: dict,
+    history: dict,
+    m_default: dict,
+    m_tuned: dict,
+    n_train: int,
+    n_test: int,
+    criterion: str,
+) -> None:
+    """
+    Write the standardized artifacts for one model into ``out_dir``:
+      results.json      -- config + per-epoch history + both metric sets
+      results.txt       -- the human-readable report
+      loss_curve.png    -- train/test loss vs epoch
+      accuracy_curve.png-- train/test accuracy vs epoch
+      metrics_bar.png   -- final test performance bars
+
+    ``config`` must contain only model id / hyperparameters / class counts —
+    never the transcript path or filenames — so nothing sensitive is written to
+    a committable file.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+
+    payload = {
+        "model": model_name,
+        "config": config,
+        "n_train": n_train,
+        "n_test": n_test,
+        "threshold_criterion": criterion,
+        "history": history,
+        "metrics": {"default": m_default, "tuned": m_tuned},
+    }
+    with open(os.path.join(out_dir, "results.json"), "w") as f:
+        json.dump(payload, f, indent=2, default=_json_default)
+
+    with open(os.path.join(out_dir, "results.txt"), "w") as f:
+        f.write(format_report(m_default, m_tuned, n_test, criterion) + "\n")
+
+    plot_loss(history, os.path.join(out_dir, "loss_curve.png"))
+    plot_accuracy(history, os.path.join(out_dir, "accuracy_curve.png"))
+    plot_metrics_bar(m_default, m_tuned, os.path.join(out_dir, "metrics_bar.png"))
+    print(f"saved results to {out_dir}/")
