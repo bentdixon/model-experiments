@@ -4,8 +4,16 @@ Language can be used a biomarker for early detection of psychiatric illnesses, b
 
 ### Language models with classifier heads
 
-Language models already have robust internal representations of language that can be utilized for downstream classification tasks. Loosely inspired by these papers, but with significant adaptions to accomodate language data and psychosis-risk dataset:
+Language models already have robust internal representations of language that can be utilized for downstream classification tasks. Challenges include variable length and inconsistent data, imbalanced classes, and overall lack of training and validation data. These models attempt to balance generalization with predictive power. Loosely inspired by these papers, but with significant adaptions to accomodate language data and psychosis-risk dataset:
 
 [Human whole epigenome modelling for clinical applications with Pleiades (2025)](https://www.biorxiv.org/content/10.1101/2025.07.16.665231v1.full.pdf)
 
 [Using Interpretability to Identify a Novel Calss of Alzheimer's Biomarkers (2026)](https://www.goodfire.ai/research/interpretability-for-alzheimers-detection#)
+
+#### Models
+`gemma_classifier_mean_pool.py`: Utilizes mean pooling strategy for all participant utterance embeddings for final classification
+
+`gemma_classifier_attention_pool.py`: Embeds each utterance separately and uses a single learned attention query to take a weighted average over a patient's utterances before final classification
+
+`gemma_classifier_attention_pool_multihead.py`: Extends attention pooling with several independent attention queries whose pooled vectors are concatenated, letting different heads attend to different linguistic signals
+
