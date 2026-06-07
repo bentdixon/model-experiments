@@ -1,158 +1,200 @@
 """
-Extracts patient-level embeddings from Gemma's last hidden state
-and trains a linear classifier for CHR vs. HC prediction.
-"""
+CHR vs. HC linear probe on a frozen Gemma base model.
 
+Pipeline:
+  1. Concatenate each patient's participant utterances into one string.
+  2. Run the FROZEN base model (no chat template) over raw text.
+  3. Extract a patient embedding via masked mean-pooling of the last
+     hidden state over content tokens (padding excluded).
+  4. Cache all embeddings once, then train a Linear(hidden -> 1) head
+     with BCEWithLogitsLoss.
+  5. Stratified 80/20 train/test split; report test AUROC + accuracy.
+
+Notes:
+  - AutoModel / AutoTokenizer (base model), NOT AutoModelForCausalLM /
+    AutoProcessor. We want raw representations, no generation, no template.
+  - Embeddings are extracted ONCE under torch.no_grad(). The backbone never
+    trains, so re-running it every epoch would be wasted compute.
+"""
+import os
+os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+
+import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-from transformers import AutoProcessor, AutoModelForCausalLM
+from torch.utils.data import TensorDataset, DataLoader
+from transformers import AutoTokenizer, AutoModel
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score, accuracy_score
+from labl.transcripts import Transcript
 from typing import List, Tuple
 
+# ----------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------
+GPU = 0
+MODEL_ID = "google/gemma-4-E2B"   # base model (no instruction tuning)
+MAX_LENGTH = 8192                  # truncate long transcripts to avoid OOM
+EXTRACT_BATCH = 8                  # transcripts per forward pass during extraction
+TRAIN_BATCH = 16                  # embeddings per gradient step
+LR = 1e-3
+EPOCHS = 30
+TEST_SIZE = 0.20
+SEED = 42
 
-class TranscriptDataset(Dataset):
+TRANSCRIPT_DIR = (
+    "/data/data/wolfflab/Data/AMPSCZ_NDA_release_4/sorted_transcripts/open"
+)
+
+
+# Embedding extraction (frozen backbone, run once)
+class GemmaEmbedder:
     """
-    Args:
-        transcripts: List of patients, each a list of utterance strings.
-        labels:      CHR=1, HC=0 per patient.
+    Wraps a frozen Gemma base model and turns raw text into one vector
+    per input via masked mean-pooling over the last hidden state.
+
+    masked mean-pooling: average the per-token hidden vectors, but only
+    over real tokens. The attention mask is 1 for real tokens and 0 for
+    padding, so multiplying by it and dividing by its sum gives the mean
+    over content only.
     """
 
-    def __init__(self, transcripts: List[List[str]], labels: List[int]):
-        assert len(transcripts) == len(labels)
-        self.transcripts = [" ".join(t) for t in transcripts]
-        self.labels = labels
-
-    def __len__(self) -> int:
-        return len(self.labels)
-
-    def __getitem__(self, idx: int) -> Tuple[str, int]:
-        return self.transcripts[idx], self.labels[idx]
-
-class GemmaCHRClassifier(nn.Module):
-    """
-    Frozen Gemma backbone + trainable linear classification head.
-
-    Embedding: last hidden state at the final token position.
-    Classifier: Linear(hidden_size -> 1) + BCEWithLogitsLoss.
-    """
-
-    def __init__(self, model_id: str):
-        super().__init__()
-
-        self.processor = AutoProcessor.from_pretrained(model_id)
-        self.backbone = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            dtype="auto",
-            device_map="auto",
-        )
-
-        # Freeze backbone
-        for param in self.backbone.parameters():
-            param.requires_grad = False
-
-        hidden_size = self.backbone.config.hidden_size
-        self.classifier = nn.Linear(hidden_size, 1)
+    def __init__(self, model_id: str, device: str):
+        self.device = device
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model = AutoModel.from_pretrained(model_id, dtype="auto").to(device)
+        self.model.eval()
+        for p in self.model.parameters():
+            p.requires_grad = False
 
     @property
-    def device(self) -> torch.device:
-        return self.backbone.device
+    def hidden_size(self) -> int:
+        return self.model.config.hidden_size
 
-    def _embed(self, text: str) -> torch.Tensor:
+    @torch.no_grad()
+    def embed_batch(self, texts: List[str]) -> torch.Tensor:
         """
-        Tokenize text, run forward pass, return last-token hidden state.
-        Shape: (1, hidden_size)
+        Returns: (len(texts), hidden_size) float32 tensor on CPU.
         """
-        messages = [{"role": "user", "content": text}]
-        formatted = self.processor.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-            enable_thinking=False,
-        )
-        inputs = self.processor(text=formatted, return_tensors="pt").to(self.device)
+        enc = self.tokenizer(
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=MAX_LENGTH,
+        ).to(self.device)
 
-        with torch.no_grad():
-            outputs = self.backbone(**inputs, output_hidden_states=True)
+        out = self.model(**enc)               # no output_hidden_states needed
+        last = out.last_hidden_state          # (B, seq_len, hidden)
 
-        # hidden_states[-1]: (1, seq_len, hidden_size) -> last token
-        return outputs.hidden_states[-1][:, -1, :]
+        mask = enc["attention_mask"].unsqueeze(-1).to(last.dtype)  # (B, seq_len, 1)
+        summed = (last * mask).sum(dim=1)                          # (B, hidden)
+        counts = mask.sum(dim=1).clamp(min=1)                      # (B, 1)
+        mean_pooled = summed / counts                              # (B, hidden)
 
-    def forward(self, texts: List[str]) -> torch.Tensor:
-        """
-        Args:
-            texts: Batch of transcript strings.
-        Returns:
-            logits: (batch_size, 1)
-        """
-        embeddings = torch.cat([self._embed(t) for t in texts], dim=0)
-        return self.classifier(embeddings)
+        return mean_pooled.float().cpu()
 
-
-class Trainer:
-    """
-    Minimal training loop for the classification head.
-
-    Args:
-        model:      GemmaCHRClassifier instance.
-        dataset:    TranscriptDataset.
-        lr:         Learning rate for AdamW.
-        epochs:     Number of full passes over the dataset.
-        batch_size: Patients per gradient step.
-    """
-
-    def __init__(
-        self,
-        model: GemmaCHRClassifier,
-        dataset: TranscriptDataset,
-        lr: float = 1e-3,
-        epochs: int = 10,
-        batch_size: int = 4,
-    ):
-        self.model = model
-        self.loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-        self.optimizer = torch.optim.AdamW(model.classifier.parameters(), lr=lr)
-        self.loss_fn = nn.BCEWithLogitsLoss()
-        self.epochs = epochs
-
-    def train(self):
-        self.model.train()
-        for epoch in range(self.epochs):
-            total_loss = 0.0
-            for texts, labels in self.loader:
-                labels = labels.float().unsqueeze(1).to(self.model.device)
-                logits = self.model(list(texts))
-                loss = self.loss_fn(logits, labels)
-                loss.backward()
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-                total_loss += loss.item()
-            print(f"Epoch {epoch + 1}/{self.epochs}  loss={total_loss / len(self.loader):.4f}")
+    def embed_all(self, texts: List[str], batch_size: int) -> torch.Tensor:
+        chunks = []
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            chunks.append(self.embed_batch(batch))
+            print(f"  embedded {min(i + batch_size, len(texts))}/{len(texts)}")
+        return torch.cat(chunks, dim=0)
 
 
-def predict(model: GemmaCHRClassifier, transcript: List[str]) -> float:
-    """Return P(CHR) for a single patient transcript."""
-    model.eval()
-    text = " ".join(transcript)
-    with torch.no_grad():
-        logit = model([text])
-    return torch.sigmoid(logit).item()
+class LinearHead(nn.Module):
+    """Single linear layer mapping a pooled embedding to one logit."""
+
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.fc = nn.Linear(hidden_size, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)  # (B, 1)
+
+
+def train_head(head: nn.Module, X_train: torch.Tensor, y_train: torch.Tensor, device: str) -> None:
+    head.to(device)
+    ds = TensorDataset(X_train, y_train)
+    loader = DataLoader(ds, batch_size=TRAIN_BATCH, shuffle=True)
+    optim = torch.optim.AdamW(head.parameters(), lr=LR)
+    loss_fn = nn.BCEWithLogitsLoss()
+
+    head.train()
+    for epoch in range(EPOCHS):
+        total = 0.0
+        for xb, yb in loader:
+            xb, yb = xb.to(device), yb.to(device).unsqueeze(1)
+            logits = head(xb)
+            loss = loss_fn(logits, yb)
+            loss.backward()
+            optim.step()
+            optim.zero_grad()
+            total += loss.item()
+        print(f"epoch {epoch + 1:02d}/{EPOCHS}  loss={total / len(loader):.4f}")
+
+
+@torch.no_grad()
+def evaluate(head: nn.Module, X_test: torch.Tensor, y_test: torch.Tensor, device: str) -> Tuple[float, float]:
+    head.eval()
+    logits = head(X_test.to(device)).squeeze(1).cpu()
+    probs = torch.sigmoid(logits).numpy()
+    preds = (probs >= 0.5).astype(int)
+    y = y_test.numpy().astype(int)
+
+    auroc = roc_auc_score(y, probs)
+    acc = accuracy_score(y, preds)
+    return auroc, acc
+
+
+def main():
+    os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    # --- load transcripts ---
+    Transcript.set_directory_path(TRANSCRIPT_DIR)
+    texts: List[str] = []
+    labels: List[int] = []
+    for t in Transcript.list_transcripts():
+        utterances = [line.text for line in t.participant_lines]
+        if not utterances:
+            continue
+        texts.append(" ".join(utterances))
+        labels.append(1 if t.group_status.name == "CHR" else 0)
+
+    y = np.array(labels, dtype=np.float32)
+    print(f"loaded {len(texts)} transcripts  "
+          f"(CHR={int(y.sum())}, HC={int((y == 0).sum())})")
+
+    # --- extract embeddings once (frozen backbone) ---
+    embedder = GemmaEmbedder(MODEL_ID, device)
+    print("extracting embeddings...")
+    X = embedder.embed_all(texts, EXTRACT_BATCH)  # (N, hidden) on CPU
+    y_t = torch.from_numpy(y)
+
+    # free the backbone before training the head
+    del embedder
+    torch.cuda.empty_cache()
+
+    # --- stratified 80/20 split ---
+    # stratify=y keeps the CHR/HC ratio the same in train and test.
+    idx = np.arange(len(texts))
+    train_idx, test_idx = train_test_split(
+        idx, test_size=TEST_SIZE, stratify=y, random_state=SEED, shuffle=True
+    )
+    X_train, X_test = X[train_idx], X[test_idx]
+    y_train, y_test = y_t[train_idx], y_t[test_idx]
+    print(f"train={len(train_idx)}  test={len(test_idx)}")
+
+    # --- train head ---
+    head = LinearHead(X.shape[1])
+    train_head(head, X_train, y_train, device)
+
+    # --- evaluate ---
+    auroc, acc = evaluate(head, X_test, y_test, device)
+    print(f"\nTEST  AUROC={auroc:.3f}  accuracy={acc:.3f}")
 
 
 if __name__ == "__main__":
-    MODEL_ID = "google/gemma-4-E2B-it"
-
-    # Placeholder data — replace with real transcripts and labels
-    transcripts = [
-        ["I feel like people are watching me.", "Things seem different lately."],
-        ["I slept well last night.", "Work has been going fine."],
-    ]
-    labels = [1, 0]  # CHR=1, HC=0
-
-    dataset = TranscriptDataset(transcripts, labels)
-    model = GemmaCHRClassifier(MODEL_ID)
-    trainer = Trainer(model, dataset, lr=1e-3, epochs=5, batch_size=2)
-
-    trainer.train()
-
-    prob = predict(model, transcripts[0])
-    print(f"P(CHR) = {prob:.3f}")
+    main()
