@@ -20,7 +20,6 @@ Pipeline:
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
 
-import json
 import numpy as np
 import torch
 import torch.nn as nn
@@ -31,6 +30,9 @@ from dotenv import load_dotenv
 from shared.utils import (
     set_seed,
     dir_fingerprint,
+    embedding_cache_dir,
+    load_dense_cache,
+    save_dense_cache,
     GemmaEmbedder,
     stratified_split,
     take,
@@ -70,7 +72,9 @@ if not TRANSCRIPT_DIR:
         "TRANSCRIPT_DIR is not set. Copy .env.example to .env and set it "
         "to the absolute path of the sorted transcripts directory."
     )
-CACHE_DIR = "./meanpool_embeddings_cache"
+# Keyed by model / featurization / max_length so other models and scripts
+# never share or invalidate this cache; anchored to the repo, not the CWD.
+CACHE_DIR = embedding_cache_dir(MODEL_ID, "transcript", MAX_LENGTH)
 
 
 # ----------------------------------------------------------------------
@@ -80,31 +84,13 @@ def cache_config() -> dict:
     return {"model_id": MODEL_ID, "max_length": MAX_LENGTH, "pooling": "masked_mean_transcript"}
 
 
-def manifest_path() -> str:
-    return os.path.join(CACHE_DIR, "manifest.json")
-
-
-def data_path() -> str:
-    return os.path.join(CACHE_DIR, "embeddings.pt")
-
-
-def cache_is_valid(fingerprint: str) -> bool:
-    mp = manifest_path()
-    if not (os.path.exists(mp) and os.path.exists(data_path())):
-        return False
-    with open(mp) as f:
-        m = json.load(f)
-    return m.get("config") == cache_config() and m.get("dir_fingerprint") == fingerprint
-
-
 def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
-    os.makedirs(CACHE_DIR, exist_ok=True)
     fingerprint = dir_fingerprint(TRANSCRIPT_DIR)
 
-    if cache_is_valid(fingerprint):
+    cached = load_dense_cache(CACHE_DIR, cache_config(), fingerprint)
+    if cached is not None:
         print("valid cache found, loading from disk")
-        rec = torch.load(data_path())
-        return rec["X"], rec["y"].numpy()
+        return cached
 
     print("cache missing or stale (config or source dir changed), rebuilding")
     Transcript.set_directory_path(TRANSCRIPT_DIR)
@@ -124,16 +110,7 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
     embedder = GemmaEmbedder(MODEL_ID, device, MAX_LENGTH)
     X = embedder.embed(texts, EXTRACT_BATCH)  # (N, d) on CPU
 
-    torch.save(
-        {"X": X.clone(), "y": torch.from_numpy(y)},  # clone: drop shared storage
-        data_path(),
-    )
-    with open(manifest_path(), "w") as f:
-        json.dump(
-            {"config": cache_config(), "n_patients": len(texts), "dir_fingerprint": fingerprint},
-            f,
-            indent=2,
-        )
+    save_dense_cache(CACHE_DIR, cache_config(), fingerprint, X, y)
 
     del embedder
     torch.cuda.empty_cache()

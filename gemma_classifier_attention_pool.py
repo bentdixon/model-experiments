@@ -21,7 +21,6 @@ Pipeline:
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
 
-import json
 import numpy as np
 import torch
 import torch.nn as nn
@@ -33,6 +32,11 @@ from dotenv import load_dotenv
 from shared.utils import (
     set_seed,
     dir_fingerprint,
+    embedding_cache_dir,
+    load_ragged_cache,
+    begin_ragged_cache,
+    save_ragged_patient,
+    finalize_ragged_cache,
     GemmaEmbedder,
     stratified_split,
     take,
@@ -72,7 +76,10 @@ if not TRANSCRIPT_DIR:
         "TRANSCRIPT_DIR is not set. Copy .env.example to .env and set it "
         "to the absolute path of the sorted transcripts directory."
     )
-CACHE_DIR = "./utterance_embeddings_cache"
+# Keyed by model / featurization / max_length so other models and scripts
+# never share or invalidate this cache; anchored to the repo, not the CWD.
+# The multihead script uses the same key, so the two still share one cache.
+CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
 
 
 # ----------------------------------------------------------------------
@@ -82,40 +89,7 @@ def cache_config() -> dict:
     return {"model_id": MODEL_ID, "max_length": MAX_LENGTH, "pooling": "masked_mean"}
 
 
-def manifest_path() -> str:
-    return os.path.join(CACHE_DIR, "manifest.json")
-
-
-def patient_path(idx: int) -> str:
-    return os.path.join(CACHE_DIR, f"patient_{idx:05d}.pt")
-
-
-def cache_is_valid(n_patients: int, fingerprint: str) -> bool:
-    mp = manifest_path()
-    if not os.path.exists(mp):
-        return False
-    with open(mp) as f:
-        m = json.load(f)
-    if (
-        m.get("config") != cache_config()
-        or m.get("n_patients") != n_patients
-        or m.get("dir_fingerprint") != fingerprint
-    ):
-        return False
-    return all(os.path.exists(patient_path(i)) for i in range(n_patients))
-
-
-def load_cache(n_patients: int) -> Tuple[List[torch.Tensor], np.ndarray]:
-    H_list, labels = [], []
-    for i in range(n_patients):
-        rec = torch.load(patient_path(i))
-        H_list.append(rec["embeddings"])
-        labels.append(rec["label"])
-    return H_list, np.array(labels, dtype=np.float32)
-
-
 def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
-    os.makedirs(CACHE_DIR, exist_ok=True)
     fingerprint = dir_fingerprint(TRANSCRIPT_DIR)
 
     Transcript.set_directory_path(TRANSCRIPT_DIR)
@@ -130,40 +104,25 @@ def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
     n_patients = len(patients)
     print(f"found {n_patients} non-empty transcripts")
 
-    if cache_is_valid(n_patients, fingerprint):
+    cached = load_ragged_cache(CACHE_DIR, cache_config(), fingerprint, n_patients)
+    if cached is not None:
         print("valid cache found, loading from disk")
-        return load_cache(n_patients)
+        return cached
 
-    # invalid or absent cache: wipe any stale patient files so a new source
-    # directory never silently reuses old embeddings
     print("cache missing or stale (config or source dir changed), rebuilding")
-    for fname in os.listdir(CACHE_DIR):
-        if fname.startswith("patient_") and fname.endswith(".pt"):
-            os.remove(os.path.join(CACHE_DIR, fname))
+    begin_ragged_cache(CACHE_DIR)
 
     print("extracting per-utterance embeddings (one-time cost)...")
     embedder = GemmaEmbedder(MODEL_ID, device, MAX_LENGTH)
     H_list, labels = [], []
     for i, (utterances, label) in enumerate(patients):
         H = embedder.embed(utterances, EXTRACT_BATCH)     # (n_i, d)
-        torch.save(
-            {"embeddings": H.clone(), "label": int(label)},  # clone: drop shared storage
-            patient_path(i),
-        )
+        save_ragged_patient(CACHE_DIR, i, H, label)
         H_list.append(H)
         labels.append(label)
         print(f"  patient {i + 1}/{n_patients}  utterances={H.shape[0]}")
 
-    with open(manifest_path(), "w") as f:
-        json.dump(
-            {
-                "config": cache_config(),
-                "n_patients": n_patients,
-                "dir_fingerprint": fingerprint,
-            },
-            f,
-            indent=2,
-        )
+    finalize_ragged_cache(CACHE_DIR, cache_config(), fingerprint, n_patients)
 
     del embedder
     torch.cuda.empty_cache()
