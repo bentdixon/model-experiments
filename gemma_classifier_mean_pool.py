@@ -31,7 +31,8 @@ from dotenv import load_dotenv
 from shared.utils import (
     set_seed,
     dir_fingerprint,
-    GemmaEmbedder,
+    HFEmbedder,
+    parse_runtime_args,
     stratified_split,
     take,
     train_head,
@@ -49,11 +50,12 @@ load_dotenv()
 # ----------------------------------------------------------------------
 GPU = 0
 MODEL_ID = "google/gemma-4-E2B"
+LOAD_MODE = "bf16"         # bf16 | 8bit | 4bit (quantize large backbones to fit)
 MAX_LENGTH = 8192          # truncate long transcripts to avoid OOM
 EXTRACT_BATCH = 8          # transcripts per forward pass during extraction
-ACCUM_STEPS = 16           # patients accumulated per optimizer step (sim. batch size)
+ACCUM_STEPS = 8           # patients accumulated per optimizer step (sim. batch size)
 LR = 1e-3
-EPOCHS = 60
+EPOCHS = 100
 TEST_SIZE = 0.20
 SEED = 42
 
@@ -61,7 +63,7 @@ SEED = 42
 #   "f1"               -> maximize CHR F1 (balanced precision/recall on CHR)
 #   "youden"           -> maximize TPR - FPR (ROC operating point, cost-neutral)
 #   "chr_recall_floor" -> maximize CHR recall s.t. HC recall >= HC_RECALL_FLOOR
-THRESHOLD_CRITERION = "f1"
+THRESHOLD_CRITERION = "youden"
 HC_RECALL_FLOOR = 0.50     # only used when criterion == "chr_recall_floor"
 
 TRANSCRIPT_DIR = os.environ.get("TRANSCRIPT_DIR")
@@ -77,7 +79,8 @@ CACHE_DIR = "./meanpool_embeddings_cache"
 # Cache (one dense (N, d) tensor for the whole cohort)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
-    return {"model_id": MODEL_ID, "max_length": MAX_LENGTH, "pooling": "masked_mean_transcript"}
+    return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
+            "pooling": "masked_mean_transcript"}
 
 
 def manifest_path() -> str:
@@ -121,7 +124,7 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
           f"(CHR={int(y.sum())}, HC={int((y == 0).sum())})")
 
     print("extracting embeddings (one-time cost)...")
-    embedder = GemmaEmbedder(MODEL_ID, device, MAX_LENGTH)
+    embedder = HFEmbedder(MODEL_ID, device, MAX_LENGTH, load_mode=LOAD_MODE)
     X = embedder.embed(texts, EXTRACT_BATCH)  # (N, d) on CPU
 
     torch.save(
@@ -159,6 +162,12 @@ class LinearHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU
+    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU)
+    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU = (
+        args.model, args.load_mode, args.extract_batch, args.gpu
+    )
+
     set_seed(SEED)
     os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -190,6 +199,7 @@ def main():
 
     config = {
         "model_id": MODEL_ID,
+        "load_mode": LOAD_MODE,
         "max_length": MAX_LENGTH,
         "pooling": "masked_mean_transcript",
         "lr": LR,

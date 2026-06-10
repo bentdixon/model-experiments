@@ -8,7 +8,7 @@ Language models already have robust internal representations of language that ca
 
 [Human whole epigenome modelling for clinical applications with Pleiades (2025)](https://www.biorxiv.org/content/10.1101/2025.07.16.665231v1.full.pdf)
 
-[Using Interpretability to Identify a Novel Calss of Alzheimer's Biomarkers (2026)](https://www.goodfire.ai/research/interpretability-for-alzheimers-detection#)
+[Using Interpretability to Identify a Novel Class of Alzheimer's Biomarkers (2026)](https://www.goodfire.ai/research/interpretability-for-alzheimers-detection#)
 
 #### Models
 `gemma_classifier_mean_pool.py`: Utilizes mean pooling strategy for all participant utterance embeddings for final classification
@@ -16,4 +16,8 @@ Language models already have robust internal representations of language that ca
 `gemma_classifier_attention_pool.py`: Embeds each utterance separately and uses a single learned attention query to take a weighted average over a patient's utterances before final classification
 
 `gemma_classifier_attention_pool_multihead.py`: Extends attention pooling with several independent attention queries whose pooled vectors are concatenated, letting different heads attend to different linguistic signals
+
+`gemma_classifier_attention_pool_ffn.py`: Attention pooling with a small feed-forward layer (Linear → GELU → Dropout → Linear) before the final logit, adding nonlinear mixing of the pooled representation
+
+`gemma_classifier_attention_pool_multihead_ffn.py`: Multi-head attention pooling with the same small feed-forward layer before the final logit
 

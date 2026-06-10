@@ -33,7 +33,8 @@ from dotenv import load_dotenv
 from shared.utils import (
     set_seed,
     dir_fingerprint,
-    GemmaEmbedder,
+    HFEmbedder,
+    parse_runtime_args,
     stratified_split,
     take,
     train_head,
@@ -51,6 +52,7 @@ load_dotenv()
 # ----------------------------------------------------------------------
 GPU = 0
 MODEL_ID = "google/gemma-4-E2B"
+LOAD_MODE = "bf16"         # bf16 | 8bit | 4bit (quantize large backbones to fit)
 MAX_LENGTH = 512            # per UTTERANCE now, not whole transcript
 EXTRACT_BATCH = 32          # utterances per forward pass during extraction
 LR = 1e-3
@@ -79,7 +81,8 @@ CACHE_DIR = "./utterance_embeddings_cache"
 # Cache (one ragged (n_i, d) tensor per patient)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
-    return {"model_id": MODEL_ID, "max_length": MAX_LENGTH, "pooling": "masked_mean"}
+    return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
+            "pooling": "masked_mean"}
 
 
 def manifest_path() -> str:
@@ -142,7 +145,7 @@ def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
             os.remove(os.path.join(CACHE_DIR, fname))
 
     print("extracting per-utterance embeddings (one-time cost)...")
-    embedder = GemmaEmbedder(MODEL_ID, device, MAX_LENGTH)
+    embedder = HFEmbedder(MODEL_ID, device, MAX_LENGTH, load_mode=LOAD_MODE)
     H_list, labels = [], []
     for i, (utterances, label) in enumerate(patients):
         H = embedder.embed(utterances, EXTRACT_BATCH)     # (n_i, d)
@@ -203,6 +206,12 @@ class AttentionPoolHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU
+    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU)
+    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU = (
+        args.model, args.load_mode, args.extract_batch, args.gpu
+    )
+
     set_seed(SEED)
     os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -235,6 +244,7 @@ def main():
 
     config = {
         "model_id": MODEL_ID,
+        "load_mode": LOAD_MODE,
         "max_length": MAX_LENGTH,
         "pooling": "attention",
         "lr": LR,

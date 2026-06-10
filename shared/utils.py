@@ -23,12 +23,13 @@ import os
 import json
 import random
 import hashlib
+import argparse
 from typing import List, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
-from transformers import AutoTokenizer, AutoModel
+from transformers import AutoTokenizer, AutoModel, BitsAndBytesConfig
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     roc_auc_score,
@@ -77,23 +78,58 @@ def dir_fingerprint(transcript_dir: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# Frozen Gemma embedder
+# Frozen HF embedder
 # ----------------------------------------------------------------------
-class GemmaEmbedder:
+class HFEmbedder:
     """
-    Frozen Gemma base model. Turns a list of strings into one vector each via
-    masked mean-pooling over each string's real (non-padding) tokens.
+    Frozen Hugging Face base model used as a feature extractor. Turns a list of
+    strings into one vector each via masked mean-pooling over each string's real
+    (non-padding) tokens. Model-agnostic: any ``AutoModel`` backbone works.
 
     The same method serves both featurizations: the mean-pool model passes one
     joined string per patient (so the whole batch is the cohort), the attention
     models pass one patient's utterances at a time.
+
+    ``load_mode`` controls how the backbone is loaded:
+      "bf16"  -> full-precision weights on a single device (small models).
+      "8bit"  -> bitsandbytes LLM.int8 (~half the bf16 footprint).
+      "4bit"  -> bitsandbytes NF4 (~a quarter), bf16 compute.
+    Quantized modes use ``device_map`` placement (no ``.to()``), which lets large
+    backbones (e.g. Llama-3.1-70B) fit a single H200. Quantization is negligible
+    for frozen pooled embeddings.
     """
 
-    def __init__(self, model_id: str, device: str, max_length: int):
+    def __init__(self, model_id: str, device: str, max_length: int, load_mode: str = "bf16"):
         self.device = device
         self.max_length = max_length
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
-        self.model = AutoModel.from_pretrained(model_id, dtype="auto").to(device)
+        # Many decoder tokenizers (e.g. Llama) ship without a pad token; padding=True
+        # batching needs one. Padding is masked out of the mean-pool, so reusing eos
+        # as pad does not affect the embeddings.
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        if load_mode == "bf16":
+            self.model = AutoModel.from_pretrained(model_id, dtype="auto").to(device)
+        elif load_mode in ("8bit", "4bit"):
+            if load_mode == "8bit":
+                bnb = BitsAndBytesConfig(load_in_8bit=True)
+            else:
+                bnb = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=torch.bfloat16,
+                )
+            # quantized models are placed by device_map and must NOT be .to()'d
+            self.model = AutoModel.from_pretrained(
+                model_id,
+                quantization_config=bnb,
+                device_map={"": 0},
+                dtype=torch.bfloat16,
+            )
+        else:
+            raise ValueError(f"unknown load_mode: {load_mode!r} (expected bf16/8bit/4bit)")
+
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad = False
@@ -110,7 +146,7 @@ class GemmaEmbedder:
             padding=True,
             truncation=True,
             max_length=self.max_length,
-        ).to(self.device)
+        ).to(self.model.device)
 
         out = self.model(**enc)
         last = out.last_hidden_state                              # (B, seq, d)
@@ -144,6 +180,34 @@ class GemmaEmbedder:
             chunks.append(self._embed_batch(sorted_texts[i : i + batch_size]))
         emb = torch.cat(chunks, dim=0)
         return emb[inv].contiguous()
+
+
+# ----------------------------------------------------------------------
+# Runtime args (model swap / loading)
+# ----------------------------------------------------------------------
+def parse_runtime_args(
+    default_model: str, default_extract_batch: int, default_gpu: int
+) -> argparse.Namespace:
+    """
+    Common CLI surface shared by every classifier script, so the frozen backbone
+    can be swapped per run without editing code. Defaults preserve each script's
+    original constants, so a no-arg run reproduces the prior behavior.
+
+      --model          HF model id for the frozen embedder.
+      --load-mode      bf16 | 8bit | 4bit  (see HFEmbedder).
+      --extract-batch  texts per forward pass during one-time extraction.
+      --gpu            CUDA device index.
+    """
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default=default_model,
+                   help="HF model id for the frozen embedder")
+    p.add_argument("--load-mode", default="bf16", choices=["bf16", "8bit", "4bit"],
+                   help="how to load the backbone (quantize large models to fit)")
+    p.add_argument("--extract-batch", type=int, default=default_extract_batch,
+                   help="texts per forward pass during embedding extraction")
+    p.add_argument("--gpu", type=int, default=default_gpu,
+                   help="CUDA device index")
+    return p.parse_args()
 
 
 # ----------------------------------------------------------------------

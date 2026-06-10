@@ -1,7 +1,7 @@
 # Secrets / local config
 .env
 
-# SSH keys that ended up in the working tree
+# SSH keys
 y
 y.pub
 
