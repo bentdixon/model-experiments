@@ -5,10 +5,10 @@ Gemma CHR-vs-HC classifiers.
 Every classifier script (mean-pool, attention-pool, multi-head attention-pool)
 differs only in (a) how a patient is featurized — one dense vector vs a ragged
 set of per-utterance vectors — and (b) the head architecture. Everything else
-(seeding, the frozen embedder, the stratified split, the training loop, the
-threshold tuning, the metrics, the reporting and the saved artifacts) is
-identical and lives here so the three stay consistent and future scripts can
-reuse it.
+(seeding, the frozen embedder, the embedding caches, the stratified split, the
+training loop, the threshold tuning, the metrics, the reporting and the saved
+artifacts) is identical and lives here so the three stay consistent and future
+scripts can reuse it.
 
 Unified head contract
 ---------------------
@@ -24,7 +24,7 @@ import json
 import random
 import hashlib
 import argparse
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -75,6 +75,138 @@ def dir_fingerprint(transcript_dir: str) -> str:
             entries.append(f"{rel}:{os.path.getsize(full)}")
     blob = "\n".join(sorted(entries)).encode()
     return hashlib.sha256(blob).hexdigest()
+
+
+# ----------------------------------------------------------------------
+# Embedding caches
+# ----------------------------------------------------------------------
+# All caches live under <repo root>/embeddings_cache, anchored to this file so
+# the same cache is found no matter which directory a script is launched from.
+# Each (model, featurization, max_length) combination gets its own directory,
+# so scripts using different models never share, invalidate or wipe each
+# other's caches. The manifest inside each directory still records the full
+# config and a source-directory fingerprint as the final validity check.
+#
+# Two layouts are supported, matching the two featurizations:
+#   dense  -- one (N, d) tensor for the whole cohort (mean-pool scripts)
+#   ragged -- one (n_i, d) tensor per patient (attention-pool scripts)
+_CACHE_ROOT = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "embeddings_cache")
+)
+
+
+def embedding_cache_dir(model_id: str, kind: str, max_length: int) -> str:
+    """
+    Cache directory for one (model, featurization, max_length) combination.
+    ``kind`` names the featurization granularity, e.g. "transcript" for one
+    vector per patient or "utterance" for one vector per utterance.
+    """
+    slug = model_id.replace("/", "--")
+    return os.path.join(_CACHE_ROOT, f"{slug}__{kind}__len{max_length}")
+
+
+def _manifest_path(cache_dir: str) -> str:
+    return os.path.join(cache_dir, "manifest.json")
+
+
+def _patient_path(cache_dir: str, idx: int) -> str:
+    return os.path.join(cache_dir, f"patient_{idx:05d}.pt")
+
+
+def _read_manifest(cache_dir: str) -> Optional[dict]:
+    mp = _manifest_path(cache_dir)
+    if not os.path.exists(mp):
+        return None
+    with open(mp) as f:
+        return json.load(f)
+
+
+def _write_manifest(cache_dir: str, config: dict, fingerprint: str, n_patients: int) -> None:
+    with open(_manifest_path(cache_dir), "w") as f:
+        json.dump(
+            {"config": config, "n_patients": n_patients, "dir_fingerprint": fingerprint},
+            f,
+            indent=2,
+        )
+
+
+def load_dense_cache(
+    cache_dir: str, config: dict, fingerprint: str
+) -> Optional[Tuple[torch.Tensor, np.ndarray]]:
+    """(X, y) if the cache matches this config and source directory, else None."""
+    m = _read_manifest(cache_dir)
+    data = os.path.join(cache_dir, "embeddings.pt")
+    if (
+        m is None
+        or m.get("config") != config
+        or m.get("dir_fingerprint") != fingerprint
+        or not os.path.exists(data)
+    ):
+        return None
+    rec = torch.load(data)
+    return rec["X"], rec["y"].numpy()
+
+
+def save_dense_cache(
+    cache_dir: str, config: dict, fingerprint: str, X: torch.Tensor, y: np.ndarray
+) -> None:
+    """Data is written before the manifest so a crash never leaves a 'valid' cache."""
+    os.makedirs(cache_dir, exist_ok=True)
+    torch.save(
+        {"X": X.clone(), "y": torch.from_numpy(y)},  # clone: drop shared storage
+        os.path.join(cache_dir, "embeddings.pt"),
+    )
+    _write_manifest(cache_dir, config, fingerprint, len(y))
+
+
+def load_ragged_cache(
+    cache_dir: str, config: dict, fingerprint: str, n_patients: int
+) -> Optional[Tuple[List[torch.Tensor], np.ndarray]]:
+    """(H_list, y) if the cache matches this config, source and count, else None."""
+    m = _read_manifest(cache_dir)
+    if (
+        m is None
+        or m.get("config") != config
+        or m.get("n_patients") != n_patients
+        or m.get("dir_fingerprint") != fingerprint
+        or not all(os.path.exists(_patient_path(cache_dir, i)) for i in range(n_patients))
+    ):
+        return None
+    H_list, labels = [], []
+    for i in range(n_patients):
+        rec = torch.load(_patient_path(cache_dir, i))
+        H_list.append(rec["embeddings"])
+        labels.append(rec["label"])
+    return H_list, np.array(labels, dtype=np.float32)
+
+
+def begin_ragged_cache(cache_dir: str) -> None:
+    """
+    Prepare for a rebuild: drop the manifest first (so an interrupted rebuild
+    can never validate), then wipe stale patient files so a new source
+    directory never silently reuses old embeddings.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    mp = _manifest_path(cache_dir)
+    if os.path.exists(mp):
+        os.remove(mp)
+    for fname in os.listdir(cache_dir):
+        if fname.startswith("patient_") and fname.endswith(".pt"):
+            os.remove(os.path.join(cache_dir, fname))
+
+
+def save_ragged_patient(cache_dir: str, idx: int, H: torch.Tensor, label: int) -> None:
+    torch.save(
+        {"embeddings": H.clone(), "label": int(label)},  # clone: drop shared storage
+        _patient_path(cache_dir, idx),
+    )
+
+
+def finalize_ragged_cache(
+    cache_dir: str, config: dict, fingerprint: str, n_patients: int
+) -> None:
+    """Write the manifest only after every patient file exists."""
+    _write_manifest(cache_dir, config, fingerprint, n_patients)
 
 
 # ----------------------------------------------------------------------

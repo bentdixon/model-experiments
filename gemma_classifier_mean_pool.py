@@ -20,7 +20,6 @@ Pipeline:
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
 
-import json
 import numpy as np
 import torch
 import torch.nn as nn
@@ -33,6 +32,9 @@ from shared.utils import (
     dir_fingerprint,
     HFEmbedder,
     parse_runtime_args,
+    embedding_cache_dir,
+    load_dense_cache,
+    save_dense_cache,
     stratified_split,
     take,
     train_head,
@@ -72,7 +74,9 @@ if not TRANSCRIPT_DIR:
         "TRANSCRIPT_DIR is not set. Copy .env.example to .env and set it "
         "to the absolute path of the sorted transcripts directory."
     )
-CACHE_DIR = "./meanpool_embeddings_cache"
+# Keyed by model / featurization / max_length so other models and scripts
+# never share or invalidate this cache; anchored to the repo, not the CWD.
+CACHE_DIR = embedding_cache_dir(MODEL_ID, "transcript", MAX_LENGTH)
 
 
 # ----------------------------------------------------------------------
@@ -83,31 +87,13 @@ def cache_config() -> dict:
             "pooling": "masked_mean_transcript"}
 
 
-def manifest_path() -> str:
-    return os.path.join(CACHE_DIR, "manifest.json")
-
-
-def data_path() -> str:
-    return os.path.join(CACHE_DIR, "embeddings.pt")
-
-
-def cache_is_valid(fingerprint: str) -> bool:
-    mp = manifest_path()
-    if not (os.path.exists(mp) and os.path.exists(data_path())):
-        return False
-    with open(mp) as f:
-        m = json.load(f)
-    return m.get("config") == cache_config() and m.get("dir_fingerprint") == fingerprint
-
-
 def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
-    os.makedirs(CACHE_DIR, exist_ok=True)
     fingerprint = dir_fingerprint(TRANSCRIPT_DIR)
 
-    if cache_is_valid(fingerprint):
+    cached = load_dense_cache(CACHE_DIR, cache_config(), fingerprint)
+    if cached is not None:
         print("valid cache found, loading from disk")
-        rec = torch.load(data_path())
-        return rec["X"], rec["y"].numpy()
+        return cached
 
     print("cache missing or stale (config or source dir changed), rebuilding")
     Transcript.set_directory_path(TRANSCRIPT_DIR)
@@ -127,16 +113,7 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
     embedder = HFEmbedder(MODEL_ID, device, MAX_LENGTH, load_mode=LOAD_MODE)
     X = embedder.embed(texts, EXTRACT_BATCH)  # (N, d) on CPU
 
-    torch.save(
-        {"X": X.clone(), "y": torch.from_numpy(y)},  # clone: drop shared storage
-        data_path(),
-    )
-    with open(manifest_path(), "w") as f:
-        json.dump(
-            {"config": cache_config(), "n_patients": len(texts), "dir_fingerprint": fingerprint},
-            f,
-            indent=2,
-        )
+    save_dense_cache(CACHE_DIR, cache_config(), fingerprint, X, y)
 
     del embedder
     torch.cuda.empty_cache()
@@ -162,11 +139,13 @@ class LinearHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, CACHE_DIR
     args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU)
     MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU = (
         args.model, args.load_mode, args.extract_batch, args.gpu
     )
+    # model may have changed via --model, so recompute the per-model cache dir
+    CACHE_DIR = embedding_cache_dir(MODEL_ID, "transcript", MAX_LENGTH)
 
     set_seed(SEED)
     os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)

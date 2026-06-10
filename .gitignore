@@ -6,6 +6,8 @@ y
 y.pub
 
 # Patient-derived embedding caches
+embeddings_cache/
+# Legacy cache locations (pre model-specific caches); safe to delete
 meanpool_embeddings_cache/
 utterance_embeddings_cache/
 
