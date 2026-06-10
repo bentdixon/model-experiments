@@ -1,14 +1,14 @@
 """
 Shared train / split / threshold / metrics / reporting utilities for the
-Gemma CHR-vs-HC classifiers.
+CHR-vs-HC classifiers.
 
-Every classifier script (mean-pool, attention-pool, multi-head attention-pool)
-differs only in (a) how a patient is featurized — one dense vector vs a ragged
-set of per-utterance vectors — and (b) the head architecture. Everything else
-(seeding, the frozen embedder, the embedding caches, the stratified split, the
-training loop, the threshold tuning, the metrics, the reporting and the saved
-artifacts) is identical and lives here so the three stay consistent and future
-scripts can reuse it.
+Every classifier script (mean-pool, attention-pool, multi-head attention-pool,
+and their FFN-head variants) differs only in (a) how a patient is featurized —
+one dense vector vs a ragged set of per-utterance vectors — and (b) the head
+architecture. Everything else (seeding, the frozen embedder, the embedding
+caches, the stratified split, the training loop, the threshold tuning, the
+metrics, the reporting and the saved artifacts) is identical and lives here so
+the variants stay consistent and future scripts can reuse it.
 
 Unified head contract
 ---------------------

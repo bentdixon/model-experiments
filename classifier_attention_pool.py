@@ -1,5 +1,5 @@
 """
-CHR vs. HC classifier using per-utterance Gemma embeddings + attention pooling.
+CHR vs. HC classifier using per-utterance HF embeddings + attention pooling.
 
 Split, training, threshold tuning, metrics, reporting and saved artifacts are
 shared with the other classifiers (see shared/utils.py) so the variants are
@@ -7,7 +7,7 @@ directly comparable.
 
 Pipeline:
   1. For each patient, embed EACH participant utterance separately with a
-     frozen Gemma base model (masked mean-pool over the utterance's tokens).
+     frozen HF base model (masked mean-pool over the utterance's tokens).
      -> a patient is a set of utterance vectors, H in R^(n_i x d).
   2. Cache these to disk (one file per patient). On rerun, load from cache
      if the config matches; otherwise re-extract.

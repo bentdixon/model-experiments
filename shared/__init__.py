@@ -1,1 +1,1 @@
-"""Shared utilities for the Gemma CHR-vs-HC classifier experiments."""
+"""Shared utilities for the CHR-vs-HC classifier experiments."""

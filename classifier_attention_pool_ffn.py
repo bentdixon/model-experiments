@@ -1,8 +1,8 @@
 """
-CHR vs. HC classifier using per-utterance Gemma embeddings + attention pooling,
+CHR vs. HC classifier using per-utterance HF embeddings + attention pooling,
 with a small FFN before the final logit.
 
-Identical to gemma_classifier_attention_pool.py except the head inserts one
+Identical to classifier_attention_pool.py except the head inserts one
 hidden layer (Linear -> GELU -> Dropout -> Linear) between the attention-pooled
 patient vector and the logit, to test whether a bit of nonlinear mixing of the
 pooled representation helps. Split, training, threshold tuning, metrics,
@@ -13,7 +13,7 @@ re-extraction is needed.
 
 Pipeline:
   1. For each patient, embed EACH participant utterance separately with a
-     frozen Gemma base model (masked mean-pool over the utterance's tokens).
+     frozen HF base model (masked mean-pool over the utterance's tokens).
      -> a patient is a set of utterance vectors, H in R^(n_i x d).
   2. Cache these to disk (one file per patient). On rerun, load from cache
      if the config matches; otherwise re-extract.

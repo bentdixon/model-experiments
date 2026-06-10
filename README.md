@@ -10,14 +10,16 @@ Language models already have robust internal representations of language that ca
 
 [Using Interpretability to Identify a Novel Class of Alzheimer's Biomarkers (2026)](https://www.goodfire.ai/research/interpretability-for-alzheimers-detection#)
 
+All variants share one **frozen** Hugging Face base model as a feature extractor — only the lightweight classifier head trains. The backbone is model-agnostic and swappable per run via a `--model` CLI argument (with `--load-mode` for 8/4-bit quantization of large models), so the same pipeline works with any `AutoModel`.
+
 #### Models
-`gemma_classifier_mean_pool.py`: Utilizes mean pooling strategy for all participant utterance embeddings for final classification
+`classifier_mean_pool.py`: Utilizes mean pooling strategy for all participant utterance embeddings for final classification
 
-`gemma_classifier_attention_pool.py`: Embeds each utterance separately and uses a single learned attention query to take a weighted average over a patient's utterances before final classification
+`classifier_attention_pool.py`: Embeds each utterance separately and uses a single learned attention query to take a weighted average over a patient's utterances before final classification
 
-`gemma_classifier_attention_pool_multihead.py`: Extends attention pooling with several independent attention queries whose pooled vectors are concatenated, letting different heads attend to different linguistic signals
+`classifier_attention_pool_multihead.py`: Extends attention pooling with several independent attention queries whose pooled vectors are concatenated, letting different heads attend to different linguistic signals
 
-`gemma_classifier_attention_pool_ffn.py`: Attention pooling with a small feed-forward layer (Linear → GELU → Dropout → Linear) before the final logit, adding nonlinear mixing of the pooled representation
+`classifier_attention_pool_ffn.py`: Attention pooling with a small feed-forward layer (Linear → GELU → Dropout → Linear) before the final logit, adding nonlinear mixing of the pooled representation
 
-`gemma_classifier_attention_pool_multihead_ffn.py`: Multi-head attention pooling with the same small feed-forward layer before the final logit
+`classifier_attention_pool_multihead_ffn.py`: Multi-head attention pooling with the same small feed-forward layer before the final logit
 

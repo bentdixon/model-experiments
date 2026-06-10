@@ -1,5 +1,5 @@
 """
-CHR vs. HC linear probe on a frozen Gemma base model (mean-pool baseline).
+CHR vs. HC linear probe on a frozen HF base model (mean-pool baseline).
 
 This is the SIMPLE baseline: one vector per patient via masked mean-pooling
 over the whole concatenated transcript. Split, training, threshold tuning,
