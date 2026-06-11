@@ -90,9 +90,15 @@ def dir_fingerprint(transcript_dir: str) -> str:
 # Two layouts are supported, matching the two featurizations:
 #   dense  -- one (N, d) tensor for the whole cohort (mean-pool scripts)
 #   ragged -- one (n_i, d) tensor per patient (attention-pool scripts)
-_CACHE_ROOT = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "embeddings_cache")
+_REPO_ROOT = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
 )
+_CACHE_ROOT = os.path.join(_REPO_ROOT, "embeddings_cache")
+
+
+def _model_slug(model_id: str) -> str:
+    """Filesystem-safe directory name for a Hugging Face model id."""
+    return model_id.replace("/", "--")
 
 
 def embedding_cache_dir(model_id: str, kind: str, max_length: int) -> str:
@@ -101,8 +107,7 @@ def embedding_cache_dir(model_id: str, kind: str, max_length: int) -> str:
     ``kind`` names the featurization granularity, e.g. "transcript" for one
     vector per patient or "utterance" for one vector per utterance.
     """
-    slug = model_id.replace("/", "--")
-    return os.path.join(_CACHE_ROOT, f"{slug}__{kind}__len{max_length}")
+    return os.path.join(_CACHE_ROOT, f"{_model_slug(model_id)}__{kind}__len{max_length}")
 
 
 def _manifest_path(cache_dir: str) -> str:
@@ -692,6 +697,16 @@ def plot_metrics_bar(m_default: dict, m_tuned: dict, out_path: str) -> None:
 # ----------------------------------------------------------------------
 # Saving
 # ----------------------------------------------------------------------
+def results_dir(model_id: str, model_name: str) -> str:
+    """
+    Output directory for one (model, classifier variant) combination, e.g.
+    results/google--gemma-4-E2B/mean_pool. Keeping the model id in the path
+    means runs with different models never overwrite each other's results;
+    anchored to the repo root so the location does not depend on the CWD.
+    """
+    return os.path.join(_REPO_ROOT, "results", _model_slug(model_id), model_name)
+
+
 def _json_default(o):
     if isinstance(o, np.floating):
         return float(o)

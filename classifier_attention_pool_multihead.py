@@ -18,7 +18,7 @@ Pipeline:
   4. Stratified shuffled 80/20 split. Per-patient grad-accumulation training
      (class-weighted BCE), monitoring train/test loss and accuracy each epoch.
   5. Tune the decision threshold on TRAIN, then report test metrics and write
-     results to results/attention_pool_multihead/.
+     results to results/<model>/attention_pool_multihead/.
 """
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
@@ -48,6 +48,7 @@ from shared.utils import (
     select_threshold,
     compute_metrics,
     format_report,
+    results_dir,
     save_results,
 )
 
@@ -67,6 +68,7 @@ EPOCHS = 30
 ACCUM_STEPS = 16           # patients accumulated per optimizer step (sim. batch size)
 TEST_SIZE = 0.20
 SEED = 42
+SESSION = "session001"     # only use baseline-session transcripts (one per patient)
 
 # Threshold tuning: how to pick the CHR/HC decision cutoff from TRAIN probs.
 #   "f1"               -> maximize CHR F1 (balanced precision/recall on CHR)
@@ -93,7 +95,7 @@ CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
     return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
-            "pooling": "masked_mean"}
+            "pooling": "masked_mean", "session": SESSION}
 
 
 def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
@@ -102,6 +104,9 @@ def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
     Transcript.set_directory_path(TRANSCRIPT_DIR)
     patients = []  # (utterances, label)
     for t in Transcript.list_transcripts():
+        # guard against non-baseline sessions
+        if t.session != SESSION:
+            continue
         utterances = [line.text for line in t.participant_lines if line.text.strip()]
         if not utterances:
             continue
@@ -236,6 +241,7 @@ def main():
         "load_mode": LOAD_MODE,
         "max_length": MAX_LENGTH,
         "pooling": "attention_multihead",
+        "session": SESSION,
         "num_heads": NUM_HEADS,
         "lr": LR,
         "epochs": EPOCHS,
@@ -246,7 +252,8 @@ def main():
         "n_hc": n_hc,
     }
     save_results(
-        "results/attention_pool_multihead", model_name="attention_pool_multihead",
+        results_dir(MODEL_ID, "attention_pool_multihead"),
+        model_name="attention_pool_multihead",
         config=config, history=history, m_default=m_default, m_tuned=m_tuned,
         n_train=len(train_idx), n_test=len(test_idx), criterion=THRESHOLD_CRITERION,
     )

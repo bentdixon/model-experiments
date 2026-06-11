@@ -15,7 +15,7 @@ Pipeline:
   5. Train Linear(d -> 1) head (per-patient grad accumulation, class-weighted
      BCE), monitoring train/test loss and accuracy every epoch.
   6. Tune the decision threshold on TRAIN, then report test metrics and write
-     results to results/mean_pool/.
+     results to results/<model>/mean_pool/.
 """
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
@@ -42,6 +42,7 @@ from shared.utils import (
     select_threshold,
     compute_metrics,
     format_report,
+    results_dir,
     save_results,
 )
 
@@ -60,6 +61,7 @@ LR = 1e-3
 EPOCHS = 100
 TEST_SIZE = 0.20
 SEED = 42
+SESSION = "session001"     # only use baseline-session transcripts (one per patient)
 
 # Threshold tuning: how to pick the CHR/HC decision cutoff from TRAIN probs.
 #   "f1"               -> maximize CHR F1 (balanced precision/recall on CHR)
@@ -84,7 +86,7 @@ CACHE_DIR = embedding_cache_dir(MODEL_ID, "transcript", MAX_LENGTH)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
     return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
-            "pooling": "masked_mean_transcript"}
+            "pooling": "masked_mean_transcript", "session": SESSION}
 
 
 def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
@@ -99,6 +101,9 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
     Transcript.set_directory_path(TRANSCRIPT_DIR)
     texts, labels = [], []
     for t in Transcript.list_transcripts():
+        # guard against non-baseline sessions
+        if t.session != SESSION:
+            continue
         utterances = [line.text for line in t.participant_lines if line.text.strip()]
         if not utterances:
             continue
@@ -181,6 +186,7 @@ def main():
         "load_mode": LOAD_MODE,
         "max_length": MAX_LENGTH,
         "pooling": "masked_mean_transcript",
+        "session": SESSION,
         "lr": LR,
         "epochs": EPOCHS,
         "accum_steps": ACCUM_STEPS,
@@ -190,7 +196,7 @@ def main():
         "n_hc": n_hc,
     }
     save_results(
-        "results/mean_pool", model_name="mean_pool", config=config,
+        results_dir(MODEL_ID, "mean_pool"), model_name="mean_pool", config=config,
         history=history, m_default=m_default, m_tuned=m_tuned,
         n_train=len(train_idx), n_test=len(test_idx), criterion=THRESHOLD_CRITERION,
     )
