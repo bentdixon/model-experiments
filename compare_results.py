@@ -32,7 +32,8 @@ AGG_METRICS = [
 
 # canonical methodology order (kept in sync with shared.utils.METHOD_ORDER)
 METHOD_ORDER = [
-    "mean_pool", "attention_pool", "attention_pool_multihead",
+    "mean_pool", "last_token", "last_token_dropout", "last_k",
+    "attention_pool", "attention_pool_multihead",
     "attention_pool_ffn", "attention_pool_multihead_ffn",
 ]
 

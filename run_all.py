@@ -36,14 +36,25 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 # of the backbone; the four attention scripts then share one utterance cache.
 # mean_pool truncates a whole transcript, so its length knob is separate from
 # the per-utterance one the four attention scripts share.
-MEAN_POOL = "classifier_mean_pool.py"
+# Transcript-level scripts (one vector per patient); they take the transcript
+# length knob. mean_pool first (its cache is the cheapest backbone smoke test),
+# then the last-token pooling variants. last_token runs before last_token_dropout
+# so the dropout variant finds the shared last-token cache already built.
+TRANSCRIPT_SCRIPTS = [
+    "classifier_mean_pool.py",
+    "classifier_last_token.py",
+    "classifier_last_token_dropout.py",
+    "classifier_last_k.py",
+]
+MEAN_POOL = TRANSCRIPT_SCRIPTS[0]  # back-compat alias
+# Utterance-level scripts share one utterance cache and take the utterance knob.
 ATTENTION_SCRIPTS = [
     "classifier_attention_pool.py",
     "classifier_attention_pool_multihead.py",
     "classifier_attention_pool_ffn.py",
     "classifier_attention_pool_multihead_ffn.py",
 ]
-SCRIPTS = [MEAN_POOL] + ATTENTION_SCRIPTS
+SCRIPTS = TRANSCRIPT_SCRIPTS + ATTENTION_SCRIPTS
 
 
 def main():
@@ -84,7 +95,7 @@ def main():
             common += [flag, str(value)]
 
     def length_for(script: str):
-        if script == MEAN_POOL:
+        if script in TRANSCRIPT_SCRIPTS:
             return args.max_length_transcript
         return args.max_length_utterance
 

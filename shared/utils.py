@@ -221,10 +221,23 @@ def finalize_ragged_cache(
 class HFEmbedder:
     """
     Frozen Hugging Face base model used as a feature extractor. Turns a list of
-    strings into one vector each via masked mean-pooling over each string's real
-    (non-padding) tokens. Model-agnostic: any ``AutoModel`` backbone works.
+    strings into one vector each. Model-agnostic: any ``AutoModel`` backbone works.
 
-    The same method serves both featurizations: the mean-pool model passes one
+    ``pooling`` selects how a string's token hidden states collapse to one vector:
+      "mean"  -> masked mean over every real (non-padding) token (default; the
+                 original baseline).
+      "last"  -> the hidden state of the LAST real token. For a causal decoder
+                 this is the only position that has attended to the whole
+                 sequence, so it is the natural summary (Suganthan et al. 2025).
+      "lastk" -> mean of the final ``last_k`` real tokens (a small tail window;
+                 tests whether the tail carries more signal than the last token
+                 alone).
+    To make "last"/"lastk" indexing deterministic the tokenizer is forced to
+    right-padding, so the real tokens always occupy ``[0, length)`` and the last
+    real token sits at ``length - 1``. Mean-pooling is padding-side invariant, so
+    forcing right padding never changes existing mean caches.
+
+    The same method serves both featurizations: the transcript models pass one
     joined string per patient (so the whole batch is the cohort), the attention
     models pass one patient's utterances at a time.
 
@@ -237,13 +250,22 @@ class HFEmbedder:
     for frozen pooled embeddings.
     """
 
-    def __init__(self, model_id: str, device: str, max_length: int, load_mode: str = "bf16"):
+    def __init__(self, model_id: str, device: str, max_length: int,
+                 load_mode: str = "bf16", pooling: str = "mean", last_k: int = 16):
+        if pooling not in ("mean", "last", "lastk"):
+            raise ValueError(f"unknown pooling: {pooling!r} (expected mean/last/lastk)")
         self.device = device
         self.max_length = max_length
+        self.pooling = pooling
+        self.last_k = last_k
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        # Deterministic last-token indexing: real tokens fill [0, length), so the
+        # last real token is at length-1 and any padding sits harmlessly after it
+        # (a causal decoder's last real token never attends to later pad tokens).
+        self.tokenizer.padding_side = "right"
         # Many decoder tokenizers (e.g. Llama) ship without a pad token; padding=True
-        # batching needs one. Padding is masked out of the mean-pool, so reusing eos
-        # as pad does not affect the embeddings.
+        # batching needs one. Padding is masked / indexed out, so reusing eos as pad
+        # does not affect the embeddings.
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
@@ -288,10 +310,28 @@ class HFEmbedder:
 
         out = self.model(**enc)
         last = out.last_hidden_state                              # (B, seq, d)
-        mask = enc["attention_mask"].unsqueeze(-1).to(last.dtype) # (B, seq, 1)
-        summed = (last * mask).sum(dim=1)                         # (B, d)
-        counts = mask.sum(dim=1).clamp(min=1)                     # (B, 1)
-        return (summed / counts).float().cpu()
+        attn = enc["attention_mask"]                              # (B, seq)
+
+        if self.pooling == "mean":
+            mask = attn.unsqueeze(-1).to(last.dtype)              # (B, seq, 1)
+            summed = (last * mask).sum(dim=1)                     # (B, d)
+            counts = mask.sum(dim=1).clamp(min=1)                 # (B, 1)
+            return (summed / counts).float().cpu()
+
+        # right-padded, so real tokens occupy [0, length); length-1 is the last one
+        lengths = attn.sum(dim=1)                                 # (B,) real-token counts
+        if self.pooling == "last":
+            idx = (lengths - 1).clamp(min=0)                     # (B,)
+            gathered = last[torch.arange(last.shape[0]), idx]    # (B, d)
+            return gathered.float().cpu()
+
+        # "lastk": mean of the final k real tokens (k clamped to each row's length)
+        vecs = []
+        for b in range(last.shape[0]):
+            L = int(lengths[b].item())
+            k = min(self.last_k, max(L, 1))
+            vecs.append(last[b, L - k:L].mean(dim=0))
+        return torch.stack(vecs).float().cpu()
 
     @torch.no_grad()
     def embed(self, texts: List[str], batch_size: int) -> torch.Tensor:
@@ -730,6 +770,9 @@ def results_dir(model_id: str, model_name: str, max_length: int, seed: int) -> s
 # here (e.g. future variants) sort after these, alphabetically.
 METHOD_ORDER = [
     "mean_pool",
+    "last_token",
+    "last_token_dropout",
+    "last_k",
     "attention_pool",
     "attention_pool_multihead",
     "attention_pool_ffn",
