@@ -198,12 +198,13 @@ class MultiHeadAttentionPoolHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, CACHE_DIR
-    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU)
-    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU = (
-        args.model, args.load_mode, args.extract_batch, args.gpu
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, CACHE_DIR
+    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED)
+    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED = (
+        args.model, args.load_mode, args.extract_batch, args.gpu,
+        args.max_length, args.seed,
     )
-    # model may have changed via --model, so recompute the per-model cache dir
+    # model / max_length may have changed via CLI, so recompute the cache dir
     CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
 
     set_seed(SEED)
@@ -252,7 +253,7 @@ def main():
         "n_hc": n_hc,
     }
     save_results(
-        results_dir(MODEL_ID, "attention_pool_multihead"),
+        results_dir(MODEL_ID, "attention_pool_multihead", MAX_LENGTH, SEED),
         model_name="attention_pool_multihead",
         config=config, history=history, m_default=m_default, m_tuned=m_tuned,
         n_train=len(train_idx), n_test=len(test_idx), criterion=THRESHOLD_CRITERION,

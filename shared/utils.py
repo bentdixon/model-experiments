@@ -20,6 +20,7 @@ per-patient feature collection is either a ``(N, d)`` tensor (indexed row-wise)
 or a Python list of tensors; both index as ``feats[i]``.
 """
 import os
+import csv
 import json
 import random
 import hashlib
@@ -323,17 +324,27 @@ class HFEmbedder:
 # Runtime args (model swap / loading)
 # ----------------------------------------------------------------------
 def parse_runtime_args(
-    default_model: str, default_extract_batch: int, default_gpu: int
+    default_model: str,
+    default_extract_batch: int,
+    default_gpu: int,
+    default_max_length: int,
+    default_seed: int,
 ) -> argparse.Namespace:
     """
     Common CLI surface shared by every classifier script, so the frozen backbone
-    can be swapped per run without editing code. Defaults preserve each script's
-    original constants, so a no-arg run reproduces the prior behavior.
+    and key hyperparameters can be swapped per run without editing code.
+    Defaults preserve each script's original constants, so a no-arg run
+    reproduces the prior behavior.
 
       --model          HF model id for the frozen embedder.
       --load-mode      bf16 | 8bit | 4bit  (see HFEmbedder).
       --extract-batch  texts per forward pass during one-time extraction.
       --gpu            CUDA device index.
+      --max-length     token truncation limit (per utterance or per transcript,
+                       matching the script's featurization). Selects its own
+                       embedding cache and results subdirectory.
+      --seed           split + training seed. Caches are seed-independent, so
+                       extra seeds only pay for head training.
     """
     p = argparse.ArgumentParser()
     p.add_argument("--model", default=default_model,
@@ -344,6 +355,10 @@ def parse_runtime_args(
                    help="texts per forward pass during embedding extraction")
     p.add_argument("--gpu", type=int, default=default_gpu,
                    help="CUDA device index")
+    p.add_argument("--max-length", type=int, default=default_max_length,
+                   help="token truncation limit for the script's featurization")
+    p.add_argument("--seed", type=int, default=default_seed,
+                   help="split + training seed")
     return p.parse_args()
 
 
@@ -697,14 +712,131 @@ def plot_metrics_bar(m_default: dict, m_tuned: dict, out_path: str) -> None:
 # ----------------------------------------------------------------------
 # Saving
 # ----------------------------------------------------------------------
-def results_dir(model_id: str, model_name: str) -> str:
+def results_dir(model_id: str, model_name: str, max_length: int, seed: int) -> str:
     """
-    Output directory for one (model, classifier variant) combination, e.g.
-    results/google--gemma-4-E2B/mean_pool. Keeping the model id in the path
-    means runs with different models never overwrite each other's results;
-    anchored to the repo root so the location does not depend on the CWD.
+    Output directory for one (model, classifier variant, max_length, seed) run,
+    e.g. results/google--gemma-4-E2B/mean_pool/len8192_seed42. Keying the path
+    by the full run config means hyperparameter variations never overwrite each
+    other's results; anchored to the repo root so the location does not depend
+    on the CWD.
     """
-    return os.path.join(_REPO_ROOT, "results", _model_slug(model_id), model_name)
+    return os.path.join(
+        _REPO_ROOT, "results", _model_slug(model_id), model_name,
+        f"len{max_length}_seed{seed}",
+    )
+
+
+# Canonical row order for the per-model summary CSV. Methodologies not listed
+# here (e.g. future variants) sort after these, alphabetically.
+METHOD_ORDER = [
+    "mean_pool",
+    "attention_pool",
+    "attention_pool_multihead",
+    "attention_pool_ffn",
+    "attention_pool_multihead_ffn",
+]
+
+# One flat row per (methodology, max_length, seed) run. "default" = fixed 0.5
+# cutoff, "tuned" = the train-derived threshold; AUROC/AUPRC are threshold-free
+# so appear once.
+SUMMARY_FIELDS = [
+    "methodology", "max_length", "seed",
+    "auroc",
+    "auprc_chr", "auprc_chr_baseline",
+    "auprc_hc", "auprc_hc_baseline",
+    "accuracy_default",
+    "chr_precision_default", "chr_recall_default", "chr_f1_default",
+    "hc_precision_default", "hc_recall_default", "hc_f1_default",
+    "threshold_tuned", "threshold_criterion",
+    "accuracy_tuned",
+    "chr_precision_tuned", "chr_recall_tuned", "chr_f1_tuned",
+    "hc_precision_tuned", "hc_recall_tuned", "hc_f1_tuned",
+    "n_train", "n_test",
+]
+
+
+def summary_csv_path(model_id: str) -> str:
+    """Per-model summary CSV, sitting above the per-methodology subdirectories."""
+    return os.path.join(_REPO_ROOT, "results", _model_slug(model_id), "summary.csv")
+
+
+def _summary_row(
+    methodology: str,
+    config: dict,
+    m_default: dict,
+    m_tuned: dict,
+    n_train: int,
+    n_test: int,
+    criterion: str,
+) -> dict:
+    def cls(m, c, k):
+        return f"{m['per_class'][c][k]:.4f}"
+
+    return {
+        "methodology": methodology,
+        "max_length": str(config.get("max_length", "")),
+        "seed": str(config.get("seed", "")),
+        "auroc": f"{m_default['auroc']:.4f}",
+        "auprc_chr": f"{m_default['auprc']['CHR']['score']:.4f}",
+        "auprc_chr_baseline": f"{m_default['auprc']['CHR']['baseline']:.4f}",
+        "auprc_hc": f"{m_default['auprc']['HC']['score']:.4f}",
+        "auprc_hc_baseline": f"{m_default['auprc']['HC']['baseline']:.4f}",
+        "accuracy_default": f"{m_default['accuracy']:.4f}",
+        "chr_precision_default": cls(m_default, "CHR", "precision"),
+        "chr_recall_default": cls(m_default, "CHR", "recall"),
+        "chr_f1_default": cls(m_default, "CHR", "f1"),
+        "hc_precision_default": cls(m_default, "HC", "precision"),
+        "hc_recall_default": cls(m_default, "HC", "recall"),
+        "hc_f1_default": cls(m_default, "HC", "f1"),
+        "threshold_tuned": f"{m_tuned['threshold']:.3f}",
+        "threshold_criterion": criterion,
+        "accuracy_tuned": f"{m_tuned['accuracy']:.4f}",
+        "chr_precision_tuned": cls(m_tuned, "CHR", "precision"),
+        "chr_recall_tuned": cls(m_tuned, "CHR", "recall"),
+        "chr_f1_tuned": cls(m_tuned, "CHR", "f1"),
+        "hc_precision_tuned": cls(m_tuned, "HC", "precision"),
+        "hc_recall_tuned": cls(m_tuned, "HC", "recall"),
+        "hc_f1_tuned": cls(m_tuned, "HC", "f1"),
+        "n_train": str(n_train),
+        "n_test": str(n_test),
+    }
+
+
+def update_summary_csv(csv_path: str, row: dict) -> None:
+    """
+    Upsert one run's row into the per-model summary CSV, keyed by
+    (methodology, max_length, seed), so the file fills up row-by-row across
+    individual runs and ends complete after a run-everything sweep. Rows keep
+    METHOD_ORDER ordering (then max_length, then seed) regardless of the order
+    the runs happened in.
+    """
+    def key(r: dict):
+        return (r["methodology"], r.get("max_length", ""), r.get("seed", ""))
+
+    rows = {}
+    if os.path.exists(csv_path):
+        with open(csv_path, newline="") as f:
+            for existing in csv.DictReader(f):
+                rows[key(existing)] = existing
+    rows[key(row)] = row
+
+    def order(k):
+        name, max_length, seed = k
+        try:
+            m = (0, METHOD_ORDER.index(name))
+        except ValueError:
+            m = (1, name)
+        def num(s):
+            return int(s) if str(s).isdigit() else -1
+        return (m, num(max_length), num(seed))
+
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for k in sorted(rows, key=order):
+            # tolerate rows written by an older schema
+            writer.writerow({fld: rows[k].get(fld, "") for fld in SUMMARY_FIELDS})
 
 
 def _json_default(o):
@@ -737,6 +869,10 @@ def save_results(
       accuracy_curve.png-- train/test accuracy vs epoch
       metrics_bar.png   -- final test performance bars
 
+    Also upserts this run's (methodology, max_length, seed) row into the
+    per-model summary CSV (results/<model>/summary.csv), so single runs fill
+    it incrementally and a full sweep fills every row.
+
     ``config`` must contain only model id / hyperparameters / class counts —
     never the transcript path or filenames — so nothing sensitive is written to
     a committable file.
@@ -761,4 +897,14 @@ def save_results(
     plot_loss(history, os.path.join(out_dir, "loss_curve.png"))
     plot_accuracy(history, os.path.join(out_dir, "accuracy_curve.png"))
     plot_metrics_bar(m_default, m_tuned, os.path.join(out_dir, "metrics_bar.png"))
+
+    # out_dir is results/<model>/<methodology>/len<λ>_seed<σ>; the per-model
+    # summary sits at results/<model>/summary.csv, two levels up
+    summary_path = os.path.join(os.path.dirname(os.path.dirname(out_dir)), "summary.csv")
+    update_summary_csv(
+        summary_path,
+        _summary_row(model_name, config, m_default, m_tuned, n_train, n_test, criterion),
+    )
+
     print(f"saved results to {out_dir}/")
+    print(f"updated summary at {summary_path}")

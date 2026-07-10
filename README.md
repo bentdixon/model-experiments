@@ -23,3 +23,28 @@ All variants share one **frozen** Hugging Face base model as a feature extractor
 
 `classifier_attention_pool_multihead_ffn.py`: Multi-head attention pooling with the same small feed-forward layer before the final logit
 
+#### Running
+
+Each script runs standalone (`python classifier_mean_pool.py --model <hf-id>`), or run every methodology in sequence with:
+
+```
+python run_all.py --model google/gemma-4-E2B-it
+```
+
+Only the flags you pass (`--model`, `--load-mode`, `--extract-batch`, `--gpu`, `--max-length`, `--seed`) are forwarded, so omitted flags keep each script's own defaults. Results land in `results/<model>/<methodology>/len<λ>_seed<σ>/`, and every run upserts its row into `results/<model>/summary.csv` — one row per `(methodology, max_length, seed)` with all accuracy statistics — so the summary fills completely after a sweep or incrementally when scripts are run by hand.
+
+#### Hyperparameter sweeps
+
+`run_all.py` can vary `MAX_LENGTH` and seed across a whole sweep. Length is per-featurization: `--max-length-utterance` goes to the four attention scripts, `--max-length-transcript` to `mean_pool`. `--seeds a b c` repeats the sweep once per seed (embedding caches are seed-independent, so only the first seed pays extraction):
+
+```
+python run_all.py --model google/gemma-4-E2B-it \
+    --max-length-utterance 1024 --max-length-transcript 16384 --seeds 42 43 44
+```
+
+Supporting tools:
+
+`truncation_stats.py`: tokenizes the cohort with a backbone's tokenizer and reports token-length percentiles and the fraction of transcripts/utterances truncated at each candidate `MAX_LENGTH`. Run it first — if nothing is truncated at the current limit, a longer limit cannot change the embeddings.
+
+`compare_results.py`: aggregates every `results/<model>/summary.csv` into `results/comparison.csv` (seed replicates reduced to mean ± sd) plus an AUROC-vs-`max_length` plot per methodology, for reading length and model-size effects side by side.
+
