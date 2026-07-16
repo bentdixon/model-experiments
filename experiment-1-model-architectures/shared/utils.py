@@ -91,9 +91,26 @@ def dir_fingerprint(transcript_dir: str) -> str:
 # Two layouts are supported, matching the two featurizations:
 #   dense  -- one (N, d) tensor for the whole cohort (mean-pool scripts)
 #   ragged -- one (n_i, d) tensor per patient (attention-pool scripts)
-_REPO_ROOT = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
-)
+def _find_repo_root(start: str) -> str:
+    """Walk up from ``start`` to the directory containing the repo marker
+    (``pyproject.toml``). This anchors the on-disk caches and results to the
+    TRUE repo root no matter how deeply this module is nested (e.g. after the
+    scripts move under experiment-1/), so the 12 GB embedding cache is never
+    orphaned or rebuilt. Falls back to the parent of this file's directory --
+    the original behavior -- if no marker is found."""
+    d = os.path.dirname(os.path.abspath(start))
+    while True:
+        if os.path.exists(os.path.join(d, "pyproject.toml")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return os.path.normpath(
+                os.path.join(os.path.dirname(os.path.abspath(start)), os.pardir)
+            )
+        d = parent
+
+
+_REPO_ROOT = _find_repo_root(__file__)
 _CACHE_ROOT = os.path.join(_REPO_ROOT, "embeddings_cache")
 
 
@@ -102,13 +119,21 @@ def _model_slug(model_id: str) -> str:
     return model_id.replace("/", "--")
 
 
-def embedding_cache_dir(model_id: str, kind: str, max_length: int) -> str:
+def embedding_cache_dir(
+    model_id: str, kind: str, max_length: int, language: Optional[str] = None
+) -> str:
     """
-    Cache directory for one (model, featurization, max_length) combination.
-    ``kind`` names the featurization granularity, e.g. "transcript" for one
-    vector per patient or "utterance" for one vector per utterance.
+    Cache directory for one (model, featurization, max_length[, language])
+    combination. ``kind`` names the featurization granularity, e.g. "transcript"
+    for one vector per patient or "utterance" for one vector per utterance.
+    ``language`` (e.g. "en") restricts the cohort to one language; when set it is
+    appended as ``__lang-<code>`` so a language-filtered cache never collides
+    with the full-cohort cache. ``language=None`` reproduces the original path.
     """
-    return os.path.join(_CACHE_ROOT, f"{_model_slug(model_id)}__{kind}__len{max_length}")
+    name = f"{_model_slug(model_id)}__{kind}__len{max_length}"
+    if language:
+        name += f"__lang-{language}"
+    return os.path.join(_CACHE_ROOT, name)
 
 
 def _manifest_path(cache_dir: str) -> str:
@@ -385,7 +410,15 @@ def parse_runtime_args(
                        embedding cache and results subdirectory.
       --seed           split + training seed. Caches are seed-independent, so
                        extra seeds only pay for head training.
+      --language       restrict the cohort to one language (e.g. "en"); omit for
+                       all languages. Selects its own embedding cache
+                       (__lang-<code>) and results tree (results_<code>/).
     """
+    try:
+        from labl.data.langs import Language
+        lang_choices = [l.name for l in Language]
+    except Exception:
+        lang_choices = None
     p = argparse.ArgumentParser()
     p.add_argument("--model", default=default_model,
                    help="HF model id for the frozen embedder")
@@ -399,6 +432,9 @@ def parse_runtime_args(
                    help="token truncation limit for the script's featurization")
     p.add_argument("--seed", type=int, default=default_seed,
                    help="split + training seed")
+    p.add_argument("--language", default=None, choices=lang_choices,
+                   help="restrict cohort to one language code (e.g. 'en'); "
+                        "omit for all languages")
     return p.parse_args()
 
 
@@ -752,16 +788,27 @@ def plot_metrics_bar(m_default: dict, m_tuned: dict, out_path: str) -> None:
 # ----------------------------------------------------------------------
 # Saving
 # ----------------------------------------------------------------------
-def results_dir(model_id: str, model_name: str, max_length: int, seed: int) -> str:
+def _results_root(language: Optional[str] = None) -> str:
+    """Top-level results directory; a language filter gets its own tree
+    (``results_<code>``) so it never overwrites the full-cohort results."""
+    return "results" if not language else f"results_{language}"
+
+
+def results_dir(
+    model_id: str, model_name: str, max_length: int, seed: int,
+    language: Optional[str] = None,
+) -> str:
     """
     Output directory for one (model, classifier variant, max_length, seed) run,
     e.g. results/google--gemma-4-E2B/mean_pool/len8192_seed42. Keying the path
     by the full run config means hyperparameter variations never overwrite each
     other's results; anchored to the repo root so the location does not depend
-    on the CWD.
+    on the CWD. A ``language`` filter routes the run under ``results_<code>/`` so
+    English-only and full-cohort sweeps stay separate (the summary CSV, derived
+    two levels up from this path, follows automatically).
     """
     return os.path.join(
-        _REPO_ROOT, "results", _model_slug(model_id), model_name,
+        _REPO_ROOT, _results_root(language), _model_slug(model_id), model_name,
         f"len{max_length}_seed{seed}",
     )
 
@@ -770,6 +817,7 @@ def results_dir(model_id: str, model_name: str, max_length: int, seed: int) -> s
 # here (e.g. future variants) sort after these, alphabetically.
 METHOD_ORDER = [
     "mean_pool",
+    "mean_pool_ffn",
     "last_token",
     "last_token_dropout",
     "last_k",
@@ -798,9 +846,11 @@ SUMMARY_FIELDS = [
 ]
 
 
-def summary_csv_path(model_id: str) -> str:
+def summary_csv_path(model_id: str, language: Optional[str] = None) -> str:
     """Per-model summary CSV, sitting above the per-methodology subdirectories."""
-    return os.path.join(_REPO_ROOT, "results", _model_slug(model_id), "summary.csv")
+    return os.path.join(
+        _REPO_ROOT, _results_root(language), _model_slug(model_id), "summary.csv"
+    )
 
 
 def _summary_row(

@@ -1,22 +1,23 @@
 """
-CHR vs. HC probe on a frozen HF decoder, LAST-TOKEN pooled, with head DROPOUT.
+CHR vs. HC linear probe on a frozen HF decoder, LAST-K pooled.
 
 Identical to classifier_last_token.py (see that file for the full list of
-improvements distilled from Suganthan et al., arXiv:2503.02656), with one
-addition: improvement #2, dropout on the head. The paper's tuned regularization
-optimum is ~10% dropout on the attention-softmax / FFN outputs; for this linear
-probe the analogous placement is dropout on the pooled feature vector before the
-final linear. It costs nothing extra to extract - the last-token embeddings are
-identical to classifier_last_token.py's, so this script SHARES that cache
-(same model / pooling / max_length key) and only retrains the head.
+improvements distilled from Suganthan et al., arXiv:2503.02656), but the pooled
+vector is the mean of the final LAST_K real tokens rather than just the single
+last token. This is improvement #3: a short tail window. It answers whether the
+tail of the sequence carries signal beyond the one final token - if last-K beats
+last-token, a few trailing positions add information; if it merely tracks
+last-token, the final token already saturates the summary.
 
-Motivation: across the model-size sweep the plain heads were unstable at the
-extremes (FFN heads collapsed to all-CHR at the smallest and largest backbones).
-Dropout is the paper-sanctioned, zero-extraction-cost lever against exactly that
-overfit-to-majority failure mode.
+LAST_K is the window size (mean of the last K real tokens). K = 1 would reduce
+exactly to classifier_last_token.py; the default here is a small window so the
+comparison is meaningful. On a causal decoder each of the last K tokens has
+attended to (almost) the whole sequence, so averaging them is a light denoising
+of the last-token summary rather than a different featurization.
 
-Pipeline is otherwise the mean_pool/last_token pipeline; results are written to
-results/<model>/last_token_dropout/.
+This script has its own cache (pooling = "last_k", keyed with K) so it never
+collides with the mean-pool or last-token caches. Results are written to
+results/<model>/last_k/.
 """
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
@@ -63,8 +64,9 @@ EPOCHS = 100
 TEST_SIZE = 0.20
 SEED = 42
 SESSION = "session001"
-POOLING = "last"           # last real token of the transcript (shares last_token cache)
-DROPOUT = 0.1              # paper's tuned optimum
+LANGUAGE = None            # optional language filter (e.g. "en"); None = all languages
+POOLING = "lastk"          # mean of the final LAST_K real tokens
+LAST_K = 16                # tail-window size (K=1 would equal last_token)
 
 THRESHOLD_CRITERION = "youden"
 HC_RECALL_FLOOR = 0.50
@@ -75,17 +77,17 @@ if not TRANSCRIPT_DIR:
         "TRANSCRIPT_DIR is not set. Copy .env.example to .env and set it "
         "to the absolute path of the sorted transcripts directory."
     )
-# Same key as classifier_last_token.py -> the two share one last-token cache.
-CACHE_DIR = embedding_cache_dir(MODEL_ID, "transcript_lasttoken", MAX_LENGTH)
+# Own cache, keyed by K so different windows never collide with each other or
+# with the mean / last-token caches.
+CACHE_DIR = embedding_cache_dir(MODEL_ID, f"transcript_lastk{LAST_K}", MAX_LENGTH, LANGUAGE)
 
 
 # ----------------------------------------------------------------------
 # Cache (one dense (N, d) tensor for the whole cohort)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
-    # must match classifier_last_token.py exactly so the cache is shared
     return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
-            "pooling": "last_token_transcript", "session": SESSION}
+            "pooling": "last_k_transcript", "last_k": LAST_K, "session": SESSION, "language": LANGUAGE}
 
 
 def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
@@ -102,6 +104,8 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
     for t in Transcript.list_transcripts():
         if t.session != SESSION:
             continue
+        if LANGUAGE and t.language.name != LANGUAGE:
+            continue
         utterances = [line.text for line in t.participant_lines if line.text.strip()]
         if not utterances:
             continue
@@ -112,8 +116,9 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
     print(f"loaded {len(texts)} transcripts  "
           f"(CHR={int(y.sum())}, HC={int((y == 0).sum())})")
 
-    print("extracting last-token embeddings (one-time cost)...")
-    embedder = HFEmbedder(MODEL_ID, device, MAX_LENGTH, load_mode=LOAD_MODE, pooling=POOLING)
+    print(f"extracting last-{LAST_K} embeddings (one-time cost)...")
+    embedder = HFEmbedder(MODEL_ID, device, MAX_LENGTH, load_mode=LOAD_MODE,
+                          pooling=POOLING, last_k=LAST_K)
     X = embedder.embed(texts, EXTRACT_BATCH)  # (N, d) on CPU
 
     save_dense_cache(CACHE_DIR, cache_config(), fingerprint, X, y)
@@ -124,32 +129,31 @@ def build_cache(device: str) -> Tuple[torch.Tensor, np.ndarray]:
 
 
 # ----------------------------------------------------------------------
-# Classifier head (linear probe + input dropout)
+# Classifier head
 # ----------------------------------------------------------------------
-class LinearDropoutHead(nn.Module):
-    """Dropout on the pooled embedding, then a single linear layer -> one logit."""
+class LinearHead(nn.Module):
+    """Single linear layer mapping one patient's pooled embedding to one logit."""
 
-    def __init__(self, hidden_size: int, p: float = 0.1):
+    def __init__(self, hidden_size: int):
         super().__init__()
-        self.drop = nn.Dropout(p)
         self.fc = nn.Linear(hidden_size, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (d,) one patient -> (1,) logit. Dropout is active only in train mode.
-        return self.fc(self.drop(x))
+        return self.fc(x)
 
 
 # ----------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, CACHE_DIR
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, LANGUAGE, CACHE_DIR
     args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED)
     MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED = (
         args.model, args.load_mode, args.extract_batch, args.gpu,
         args.max_length, args.seed,
     )
-    CACHE_DIR = embedding_cache_dir(MODEL_ID, "transcript_lasttoken", MAX_LENGTH)
+    LANGUAGE = args.language
+    CACHE_DIR = embedding_cache_dir(MODEL_ID, f"transcript_lastk{LAST_K}", MAX_LENGTH, LANGUAGE)
 
     set_seed(SEED)
     os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)
@@ -164,7 +168,7 @@ def main():
     y_train, y_test = y[train_idx], y[test_idx]
     print(f"train={len(train_idx)}  test={len(test_idx)}")
 
-    head = LinearDropoutHead(X.shape[1], p=DROPOUT)
+    head = LinearHead(X.shape[1])
     history = train_head(
         head, X_train, y_train, X_test, y_test, device,
         epochs=EPOCHS, lr=LR, accum_steps=ACCUM_STEPS,
@@ -183,8 +187,8 @@ def main():
         "model_id": MODEL_ID,
         "load_mode": LOAD_MODE,
         "max_length": MAX_LENGTH,
-        "pooling": "last_token_transcript",
-        "dropout": DROPOUT,
+        "pooling": "last_k_transcript",
+        "last_k": LAST_K,
         "session": SESSION,
         "lr": LR,
         "epochs": EPOCHS,
@@ -195,8 +199,8 @@ def main():
         "n_hc": n_hc,
     }
     save_results(
-        results_dir(MODEL_ID, "last_token_dropout", MAX_LENGTH, SEED),
-        model_name="last_token_dropout", config=config,
+        results_dir(MODEL_ID, "last_k", MAX_LENGTH, SEED, LANGUAGE),
+        model_name="last_k", config=config,
         history=history, m_default=m_default, m_tuned=m_tuned,
         n_train=len(train_idx), n_test=len(test_idx), criterion=THRESHOLD_CRITERION,
     )

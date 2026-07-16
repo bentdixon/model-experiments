@@ -1,10 +1,15 @@
 """
 CHR vs. HC classifier using per-utterance HF embeddings + multi-head
-attention pooling.
+attention pooling, with a small FFN before the final logit.
 
-Split, training, threshold tuning, metrics, reporting and saved artifacts are
-shared with the other classifiers (see shared/utils.py) so the variants are
-directly comparable.
+Identical to classifier_attention_pool_multihead.py except the head
+inserts one hidden layer (Linear -> GELU -> Dropout -> Linear) between the
+concatenated multi-head pooled vector and the logit, to test whether a bit of
+nonlinear mixing of the pooled representation helps. Split, training, threshold
+tuning, metrics, reporting and saved artifacts are shared with the other
+classifiers (see shared/utils.py) so the variants are directly comparable. The
+embedding cache is shared with the linear attention models (identical
+cache_config), so no re-extraction is needed.
 
 Pipeline:
   1. For each patient, embed EACH participant utterance separately with a
@@ -12,13 +17,13 @@ Pipeline:
      -> a patient is a set of utterance vectors, H in R^(n_i x d).
   2. Cache these to disk (one file per patient). On rerun, load from cache
      if the config matches; otherwise re-extract.
-  3. MultiHeadAttentionPoolHead learns NUM_HEADS independent weighted averages
-     over each patient's utterance vectors, concatenates them, then a linear
-     classifier predicts CHR (1) vs HC (0).
+  3. MultiHeadAttentionPoolFFNHead learns NUM_HEADS independent weighted
+     averages over each patient's utterance vectors, concatenates them, then a
+     1-hidden-layer FFN predicts CHR (1) vs HC (0).
   4. Stratified shuffled 80/20 split. Per-patient grad-accumulation training
      (class-weighted BCE), monitoring train/test loss and accuracy each epoch.
   5. Tune the decision threshold on TRAIN, then report test metrics and write
-     results to results/<model>/attention_pool_multihead/.
+     results to results/<model>/attention_pool_multihead_ffn/.
 """
 import os
 os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
@@ -63,12 +68,15 @@ LOAD_MODE = "bf16"         # bf16 | 8bit | 4bit (quantize large backbones to fit
 MAX_LENGTH = 512            # per UTTERANCE now, not whole transcript
 EXTRACT_BATCH = 32          # utterances per forward pass during extraction
 NUM_HEADS = 4               # independent attention queries
+MLP_HIDDEN = 128           # width of the hidden layer before the logit
+DROPOUT = 0.3              # dropout on the hidden layer
 LR = 1e-3
 EPOCHS = 30
 ACCUM_STEPS = 16           # patients accumulated per optimizer step (sim. batch size)
 TEST_SIZE = 0.20
 SEED = 42
 SESSION = "session001"     # only use baseline-session transcripts (one per patient)
+LANGUAGE = None            # optional language filter (e.g. "en"); None = all languages
 
 # Threshold tuning: how to pick the CHR/HC decision cutoff from TRAIN probs.
 #   "f1"               -> maximize CHR F1 (balanced precision/recall on CHR)
@@ -86,8 +94,8 @@ if not TRANSCRIPT_DIR:
 
 # Keyed by model / featurization / max_length so other models and scripts
 # never share or invalidate this cache; anchored to the repo, not the CWD.
-# The single-head script uses the same key, so the two still share one cache.
-CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
+# The other utterance-level scripts use the same key, so they share one cache.
+CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH, LANGUAGE)
 
 
 # ----------------------------------------------------------------------
@@ -95,7 +103,7 @@ CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
     return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
-            "pooling": "masked_mean", "session": SESSION}
+            "pooling": "masked_mean", "session": SESSION, "language": LANGUAGE}
 
 
 def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
@@ -106,6 +114,8 @@ def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
     for t in Transcript.list_transcripts():
         # guard against non-baseline sessions
         if t.session != SESSION:
+            continue
+        if LANGUAGE and t.language.name != LANGUAGE:
             continue
         utterances = [line.text for line in t.participant_lines if line.text.strip()]
         if not utterances:
@@ -142,36 +152,44 @@ def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
 
 
 # ----------------------------------------------------------------------
-# Multi-head attention-pooling classifier head
+# Multi-head attention-pooling classifier head with a small FFN
 # ----------------------------------------------------------------------
-class MultiHeadAttentionPoolHead(nn.Module):
+class MultiHeadAttentionPoolFFNHead(nn.Module):
     """
     NUM_HEADS independent learned weighted averages over a patient's utterance
     embeddings. Each head has its own query vector and produces its own patient
-    vector; the heads are concatenated and fed to a linear classifier. Backbone
-    stays frozen; only this trains.
+    vector; the heads are concatenated and fed to a 1-hidden-layer FFN
+    classifier. Backbone stays frozen; only this trains.
 
     queries Q:  (num_heads, d) -- one learned scoring vector per head.
     scores:     per head, dot of each utterance with that head's query.
     weights a:  per head, softmax over utterances (each head's weights sum to 1).
     z_h:        per head, weighted sum of utterance vectors (a patient vector).
     z:          concatenation of all z_h -> (num_heads * d,).
-    logit:      linear(z) -> scalar.
+    head:       Linear(num_heads*d -> mlp_hidden) -> GELU -> Dropout
+                -> Linear(mlp_hidden -> 1).
 
     Why multi-head: a single query learns one notion of "what matters". Multiple
     queries let different heads attend to different signals (e.g. one head on
-    disfluent utterances, another on referentially sparse ones). More capacity,
-    so more overfitting risk on the minority class -- watch HC metrics.
+    disfluent utterances, another on referentially sparse ones). The FFN then
+    models nonlinear combinations of those heads' vectors rather than a single
+    linear boundary. More capacity, so more overfitting risk on the minority
+    class -- watch HC metrics.
     """
 
-    def __init__(self, hidden_size: int, num_heads: int):
+    def __init__(self, hidden_size: int, num_heads: int, mlp_hidden: int, dropout: float):
         super().__init__()
         self.num_heads = num_heads
         self.hidden_size = hidden_size
         self.queries = nn.Parameter(
             torch.randn(num_heads, hidden_size) / hidden_size**0.5
         )
-        self.fc = nn.Linear(num_heads * hidden_size, 1)
+        self.head = nn.Sequential(
+            nn.Linear(num_heads * hidden_size, mlp_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden, 1),
+        )
 
     def forward(self, H: torch.Tensor) -> torch.Tensor:
         """
@@ -182,7 +200,7 @@ class MultiHeadAttentionPoolHead(nn.Module):
         weights = F.softmax(scores, dim=0)                     # (n, num_heads), each col sums to 1
         z = weights.T @ H                                      # (num_heads, d)
         z = z.reshape(-1)                                      # (num_heads * d,)
-        return self.fc(z)                                      # (1,)
+        return self.head(z)                                    # (1,)
 
     @torch.no_grad()
     def attention_weights(self, H: torch.Tensor) -> torch.Tensor:
@@ -198,14 +216,15 @@ class MultiHeadAttentionPoolHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, CACHE_DIR
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, LANGUAGE, CACHE_DIR
     args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED)
     MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED = (
         args.model, args.load_mode, args.extract_batch, args.gpu,
         args.max_length, args.seed,
     )
+    LANGUAGE = args.language
     # model / max_length may have changed via CLI, so recompute the cache dir
-    CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
+    CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH, LANGUAGE)
 
     set_seed(SEED)
     os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)
@@ -221,7 +240,7 @@ def main():
     y_train, y_test = y[train_idx], y[test_idx]
     print(f"train={len(train_idx)}  test={len(test_idx)}  heads={NUM_HEADS}")
 
-    head = MultiHeadAttentionPoolHead(d, NUM_HEADS)
+    head = MultiHeadAttentionPoolFFNHead(d, NUM_HEADS, MLP_HIDDEN, DROPOUT)
     history = train_head(
         head, H_train, y_train, H_test, y_test, device,
         epochs=EPOCHS, lr=LR, accum_steps=ACCUM_STEPS,
@@ -241,9 +260,11 @@ def main():
         "model_id": MODEL_ID,
         "load_mode": LOAD_MODE,
         "max_length": MAX_LENGTH,
-        "pooling": "attention_multihead",
+        "pooling": "attention_multihead_ffn",
         "session": SESSION,
         "num_heads": NUM_HEADS,
+        "mlp_hidden": MLP_HIDDEN,
+        "dropout": DROPOUT,
         "lr": LR,
         "epochs": EPOCHS,
         "accum_steps": ACCUM_STEPS,
@@ -253,8 +274,8 @@ def main():
         "n_hc": n_hc,
     }
     save_results(
-        results_dir(MODEL_ID, "attention_pool_multihead", MAX_LENGTH, SEED),
-        model_name="attention_pool_multihead",
+        results_dir(MODEL_ID, "attention_pool_multihead_ffn", MAX_LENGTH, SEED, LANGUAGE),
+        model_name="attention_pool_multihead_ffn",
         config=config, history=history, m_default=m_default, m_tuned=m_tuned,
         n_train=len(train_idx), n_test=len(test_idx), criterion=THRESHOLD_CRITERION,
     )

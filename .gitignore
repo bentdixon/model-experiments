@@ -1,9 +1,18 @@
 # Secrets / local config
 .env
 
+# Local-only working docs (not committed by request)
+experiment-1-model-architectures/SUMMARY.md
+
 # SSH keys
 y
 y.pub
+
+# Patient-derived results (per-run artifacts + summary/comparison CSVs).
+# results/ is the full cohort; results_<lang>/ (e.g. results_en/) are the
+# language-filtered experiment-1 trees. All patient-derived -- never commit.
+results/
+results_*/
 
 # Patient-derived embedding caches
 embeddings_cache/

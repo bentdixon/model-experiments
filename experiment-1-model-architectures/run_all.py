@@ -42,6 +42,7 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 # so the dropout variant finds the shared last-token cache already built.
 TRANSCRIPT_SCRIPTS = [
     "classifier_mean_pool.py",
+    "classifier_mean_pool_ffn.py",
     "classifier_last_token.py",
     "classifier_last_token_dropout.py",
     "classifier_last_k.py",
@@ -75,6 +76,10 @@ def main():
     p.add_argument("--max-length-transcript", type=int, default=None,
                    help="--max-length forwarded to mean_pool (whole-transcript "
                         "truncation)")
+    p.add_argument("--language", default=None,
+                   help="restrict the cohort to one language code (e.g. 'en'); "
+                        "forwarded to every script. Selects its own caches "
+                        "(__lang-<code>) and results tree (results_<code>/).")
     p.add_argument("--seeds", type=int, nargs="+", default=[None],
                    help="one or more seeds; the whole sweep repeats per seed "
                         "(embedding caches are seed-independent, so only the "
@@ -90,6 +95,7 @@ def main():
         ("--load-mode", args.load_mode),
         ("--extract-batch", args.extract_batch),
         ("--gpu", args.gpu),
+        ("--language", args.language),
     ]:
         if value is not None:
             common += [flag, str(value)]

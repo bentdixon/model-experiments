@@ -18,10 +18,20 @@ Usage:
 import os
 import csv
 import glob
+import argparse
 from collections import defaultdict
 
-_REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
-_RESULTS = os.path.join(_REPO_ROOT, "results")
+# Anchor results/ to the true repo root (where pyproject.toml lives) via the
+# same finder shared/utils.py uses, so this keeps working when the scripts are
+# nested under experiment-1/ -- results stay at the repo root, not beside this
+# file.
+from shared.utils import _REPO_ROOT
+
+
+def results_root(language=None):
+    """Full-cohort results live under results/; a language filter (e.g. 'en')
+    gets its own tree results_<code>/, matching shared.utils._results_root."""
+    return os.path.join(_REPO_ROOT, "results" if not language else f"results_{language}")
 
 # metrics averaged across seeds (mean + sd reported for each)
 AGG_METRICS = [
@@ -32,7 +42,7 @@ AGG_METRICS = [
 
 # canonical methodology order (kept in sync with shared.utils.METHOD_ORDER)
 METHOD_ORDER = [
-    "mean_pool", "last_token", "last_token_dropout", "last_k",
+    "mean_pool", "mean_pool_ffn", "last_token", "last_token_dropout", "last_k",
     "attention_pool", "attention_pool_multihead",
     "attention_pool_ffn", "attention_pool_multihead_ffn",
 ]
@@ -47,10 +57,10 @@ def _mean_sd(xs):
     return m, var ** 0.5
 
 
-def load_rows():
+def load_rows(results):
     """(model, methodology, max_length) -> list of per-seed metric dicts."""
     groups = defaultdict(list)
-    for path in glob.glob(os.path.join(_RESULTS, "*", "summary.csv")):
+    for path in glob.glob(os.path.join(results, "*", "summary.csv")):
         model = os.path.basename(os.path.dirname(path))
         with open(path, newline="") as f:
             for r in csv.DictReader(f):
@@ -95,9 +105,9 @@ def build_comparison(groups):
     return fields, rows
 
 
-def write_csv(fields, rows):
-    out = os.path.join(_RESULTS, "comparison.csv")
-    os.makedirs(_RESULTS, exist_ok=True)
+def write_csv(fields, rows, results):
+    out = os.path.join(results, "comparison.csv")
+    os.makedirs(results, exist_ok=True)
     with open(out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
@@ -106,7 +116,7 @@ def write_csv(fields, rows):
     return out
 
 
-def plot(rows):
+def plot(rows, results):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -145,19 +155,26 @@ def plot(rows):
         axes[j // ncol][j % ncol].axis("off")
 
     fig.tight_layout()
-    out = os.path.join(_RESULTS, "comparison_auroc.png")
+    out = os.path.join(results, "comparison_auroc.png")
     fig.savefig(out, dpi=120)
     print(f"wrote {out}")
 
 
 def main():
-    groups = load_rows()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--language", default=None,
+                   help="aggregate the language-filtered results tree "
+                        "(results_<code>/) instead of the full-cohort results/")
+    args = p.parse_args()
+    results = results_root(args.language)
+
+    groups = load_rows(results)
     if not groups:
-        print(f"no summary.csv files found under {_RESULTS}/")
+        print(f"no summary.csv files found under {results}/")
         return
     fields, rows = build_comparison(groups)
-    write_csv(fields, rows)
-    plot(rows)
+    write_csv(fields, rows, results)
+    plot(rows, results)
 
 
 if __name__ == "__main__":
