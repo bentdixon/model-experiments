@@ -161,6 +161,21 @@ def _write_manifest(cache_dir: str, config: dict, fingerprint: str, n_patients: 
         )
 
 
+def _configs_match(stored: Optional[dict], expected: dict) -> bool:
+    """
+    Compare cache configs treating an absent key as equivalent to a None value.
+    Adding an optional field (e.g. "language": None for the full cohort) must not
+    invalidate caches written before that field existed -- matching the documented
+    intent that language=None leaves existing caches unchanged. A non-None value
+    still has to match exactly (a full-cohort config never validates a "language":
+    "en" cache, and vice versa).
+    """
+    if stored is None:
+        return False
+    drop_none = lambda d: {k: v for k, v in d.items() if v is not None}
+    return drop_none(stored) == drop_none(expected)
+
+
 def load_dense_cache(
     cache_dir: str, config: dict, fingerprint: str
 ) -> Optional[Tuple[torch.Tensor, np.ndarray]]:
@@ -169,7 +184,7 @@ def load_dense_cache(
     data = os.path.join(cache_dir, "embeddings.pt")
     if (
         m is None
-        or m.get("config") != config
+        or not _configs_match(m.get("config"), config)
         or m.get("dir_fingerprint") != fingerprint
         or not os.path.exists(data)
     ):
@@ -197,7 +212,7 @@ def load_ragged_cache(
     m = _read_manifest(cache_dir)
     if (
         m is None
-        or m.get("config") != config
+        or not _configs_match(m.get("config"), config)
         or m.get("n_patients") != n_patients
         or m.get("dir_fingerprint") != fingerprint
         or not all(os.path.exists(_patient_path(cache_dir, i)) for i in range(n_patients))
