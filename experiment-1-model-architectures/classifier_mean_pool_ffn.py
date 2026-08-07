@@ -70,6 +70,7 @@ ACCUM_STEPS = 8            # patients accumulated per optimizer step (sim. batch
 LR = 1e-3
 EPOCHS = 100
 TEST_SIZE = 0.20
+PATIENCE = 5               # early-stop after this many epochs without train-loss improvement (0 = off)
 SEED = 42
 SESSION = "session001"     # only use baseline-session transcripts (one per patient)
 LANGUAGE = None            # optional language filter (e.g. "en"); None = all languages
@@ -167,11 +168,11 @@ class FFNHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, LANGUAGE, CACHE_DIR
-    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED)
-    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED = (
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, LANGUAGE, PATIENCE, CACHE_DIR
+    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, PATIENCE)
+    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, PATIENCE = (
         args.model, args.load_mode, args.extract_batch, args.gpu,
-        args.max_length, args.seed,
+        args.max_length, args.seed, args.patience,
     )
     LANGUAGE = args.language
     # model / max_length may have changed via CLI, so recompute the cache dir
@@ -193,7 +194,7 @@ def main():
     head = FFNHead(X.shape[1], MLP_HIDDEN, DROPOUT)
     history = train_head(
         head, X_train, y_train, X_test, y_test, device,
-        epochs=EPOCHS, lr=LR, accum_steps=ACCUM_STEPS,
+        epochs=EPOCHS, lr=LR, accum_steps=ACCUM_STEPS, patience=PATIENCE,
     )
 
     # derive threshold on TRAIN probs only, then freeze for test
@@ -219,6 +220,7 @@ def main():
         "accum_steps": ACCUM_STEPS,
         "test_size": TEST_SIZE,
         "seed": SEED,
+        "patience": PATIENCE,
         "n_chr": n_chr,
         "n_hc": n_hc,
     }
