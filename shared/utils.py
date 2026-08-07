@@ -323,7 +323,8 @@ class HFEmbedder:
 # Runtime args (model swap / loading)
 # ----------------------------------------------------------------------
 def parse_runtime_args(
-    default_model: str, default_extract_batch: int, default_gpu: int
+    default_model: str, default_extract_batch: int, default_gpu: int,
+    default_patience: int = 5,
 ) -> argparse.Namespace:
     """
     Common CLI surface shared by every classifier script, so the frozen backbone
@@ -334,6 +335,8 @@ def parse_runtime_args(
       --load-mode      bf16 | 8bit | 4bit  (see HFEmbedder).
       --extract-batch  texts per forward pass during one-time extraction.
       --gpu            CUDA device index.
+      --patience       early-stop after this many epochs without train-loss
+                       improvement (0 disables; see train_head).
     """
     p = argparse.ArgumentParser()
     p.add_argument("--model", default=default_model,
@@ -344,6 +347,9 @@ def parse_runtime_args(
                    help="texts per forward pass during embedding extraction")
     p.add_argument("--gpu", type=int, default=default_gpu,
                    help="CUDA device index")
+    p.add_argument("--patience", type=int, default=default_patience,
+                   help="early-stop after this many epochs without train-loss "
+                        "improvement (0 disables)")
     return p.parse_args()
 
 
@@ -414,6 +420,7 @@ def train_head(
     epochs: int,
     lr: float,
     accum_steps: int,
+    patience: int = 0,
     use_class_weight: bool = True,
 ) -> dict:
     """
@@ -424,8 +431,14 @@ def train_head(
     stops dominating.
 
     After every epoch the TRAIN and TEST splits are evaluated with no gradient
-    (monitoring only — never used for model selection or early stopping) so the
-    returned history can be plotted as loss/accuracy vs epoch.
+    so the returned history can be plotted as loss/accuracy vs epoch. The TEST
+    split is monitoring only — never used for model selection or early stopping.
+
+    With ``patience`` > 0, training stops once TRAIN loss has gone ``patience``
+    consecutive epochs without a new best (0 disables). Train loss is the
+    monitor because there is no validation split: stopping on test loss would
+    leak the test set into model selection and bias its reported metrics. This
+    therefore detects convergence (loss plateau), not overfitting.
 
     Returns history:
       {"epoch", "train_loss", "test_loss", "train_acc", "test_acc"} (lists).
@@ -447,6 +460,8 @@ def train_head(
         "epoch": [], "train_loss": [], "test_loss": [],
         "train_acc": [], "test_acc": [],
     }
+    best_loss = float("inf")
+    epochs_without_improvement = 0
 
     for epoch in range(epochs):
         head.train()
@@ -476,6 +491,19 @@ def train_head(
             f"train_loss={tr_loss:.4f} test_loss={te_loss:.4f}  "
             f"train_acc={tr_acc:.3f} test_acc={te_acc:.3f}"
         )
+
+        if patience > 0:
+            if tr_loss < best_loss:
+                best_loss = tr_loss
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
+                if epochs_without_improvement >= patience:
+                    print(
+                        f"early stop at epoch {epoch + 1}: train loss has not "
+                        f"improved in {patience} epochs"
+                    )
+                    break
 
     return history
 

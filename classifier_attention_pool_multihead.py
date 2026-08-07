@@ -66,6 +66,7 @@ NUM_HEADS = 4               # independent attention queries
 LR = 1e-3
 EPOCHS = 30
 ACCUM_STEPS = 16           # patients accumulated per optimizer step (sim. batch size)
+PATIENCE = 5               # early-stop after this many epochs without train-loss improvement (0 = off)
 TEST_SIZE = 0.20
 SEED = 42
 SESSION = "session001"     # only use baseline-session transcripts (one per patient)
@@ -198,10 +199,10 @@ class MultiHeadAttentionPoolHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, CACHE_DIR
-    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU)
-    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU = (
-        args.model, args.load_mode, args.extract_batch, args.gpu
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, PATIENCE, CACHE_DIR
+    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, PATIENCE)
+    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, PATIENCE = (
+        args.model, args.load_mode, args.extract_batch, args.gpu, args.patience
     )
     # model may have changed via --model, so recompute the per-model cache dir
     CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
@@ -223,7 +224,7 @@ def main():
     head = MultiHeadAttentionPoolHead(d, NUM_HEADS)
     history = train_head(
         head, H_train, y_train, H_test, y_test, device,
-        epochs=EPOCHS, lr=LR, accum_steps=ACCUM_STEPS,
+        epochs=EPOCHS, lr=LR, accum_steps=ACCUM_STEPS, patience=PATIENCE,
     )
 
     # derive threshold on TRAIN probs only, then freeze for test
@@ -245,6 +246,7 @@ def main():
         "num_heads": NUM_HEADS,
         "lr": LR,
         "epochs": EPOCHS,
+        "patience": PATIENCE,
         "accum_steps": ACCUM_STEPS,
         "test_size": TEST_SIZE,
         "seed": SEED,
