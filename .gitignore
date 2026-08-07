@@ -10,6 +10,22 @@ embeddings_cache/
 # Legacy cache locations (pre model-specific caches); safe to delete
 meanpool_embeddings_cache/
 utterance_embeddings_cache/
+# Per-experiment caches. These hold transcript-derived embeddings alongside a
+# metadata table keyed by subject_id, so they are patient-derived in the same
+# sense as embeddings_cache/ and must never leave the cluster.
+experiments/*/cache/
+
+# Run outputs. Kept local: result tables include per-transcript rows carrying
+# subject_id joined to clinical status, site and language.
+results/
+results_*/
+
+# Run logs
+*.log
+
+# OS / editor
+.DS_Store
+.idea/
 
 # Python
 __pycache__/
