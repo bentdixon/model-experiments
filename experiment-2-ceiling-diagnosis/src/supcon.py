@@ -32,12 +32,15 @@ from .report import md_table, stage_section, write_csv
 
 # Fine-tuning configuration. Deliberately conservative: at ~1400 training
 # transcripts the labels cannot constrain a multi-billion-parameter encoder, so
-# only the top blocks move and only for a few epochs.
+# only the top blocks move, with early stopping deciding the length of training.
 MAX_LENGTH = 1024
 BATCH_SUBJECTS = 16
 TRAINABLE_BLOCKS = 2
-EPOCHS = 8
-PATIENCE = 3
+# High enough that PATIENCE decides when to stop, not the cap. The first run
+# stopped at the cap with validation AUROC still climbing, which makes the result
+# a statement about the budget rather than about the objective.
+EPOCHS = 40
+PATIENCE = 5
 LR_ENCODER = 1e-5
 LR_HEAD = 1e-3
 TEMPERATURE = 0.07
@@ -142,10 +145,42 @@ def _embed(model, tokenizer, texts, device, batch_size=8) -> np.ndarray:
     return np.concatenate(out)
 
 
-def _probe_auroc(X_tr, y_tr, X_te, y_te) -> float:
+def _probe_scores(X_tr, y_tr, X_te) -> np.ndarray:
     p = Pipeline([("scale", StandardScaler()), ("clf", LogisticRegression(max_iter=5000))])
     p.fit(X_tr, y_tr)
-    return float(roc_auc_score(y_te, p.predict_proba(X_te)[:, 1]))
+    return p.predict_proba(X_te)[:, 1]
+
+
+def _probe_auroc(X_tr, y_tr, X_te, y_te) -> float:
+    return float(roc_auc_score(y_te, _probe_scores(X_tr, y_tr, X_te)))
+
+
+def paired_bootstrap(y: np.ndarray, s_a: np.ndarray, s_b: np.ndarray, groups: np.ndarray,
+                     n_boot: int = 5000, seed: int = 0) -> tuple:
+    """
+    Percentile CI for AUROC(b) - AUROC(a), resampling the holdout subjects.
+
+    Paired and bootstrapped because the stage-5 comparison is a SINGLE split, so
+    it has no fold-to-fold dispersion of its own. Judging its delta against
+    stage 1's cross-validated fold standard deviation -- as the first version of
+    this report did -- compares against the wrong source of variation entirely
+    and will call a one-standard-error difference a result.
+
+    Resampling is at the subject level, not the row level, for the same reason
+    the folds are grouped: rows from one subject are not independent draws.
+    """
+    rng = np.random.default_rng(seed)
+    subjects = np.unique(groups)
+    rows_of = {s: np.flatnonzero(groups == s) for s in subjects}
+    deltas = []
+    for _ in range(n_boot):
+        drawn = subjects[rng.integers(0, len(subjects), len(subjects))]
+        idx = np.concatenate([rows_of[s] for s in drawn])
+        if len(np.unique(y[idx])) < 2:
+            continue
+        deltas.append(roc_auc_score(y[idx], s_b[idx]) - roc_auc_score(y[idx], s_a[idx]))
+    d = np.array(deltas)
+    return float(np.percentile(d, 2.5)), float(np.percentile(d, 97.5)), float(d.mean())
 
 
 def _site_decodability(X_tr, s_tr, X_te, s_te) -> tuple:
@@ -249,11 +284,14 @@ def run_stage5(cfg, meta, analysis_idx, holdout_idx, gate, force=False) -> str:
     tuned_holdout = _embed(model, tokenizer, [texts[i] for i in holdout_idx], device)
 
     ya, yh = y_all[analysis_idx], y_all[holdout_idx]
+    s_frozen = _probe_scores(frozen["analysis"], ya, frozen["holdout"])
+    s_tuned = _probe_scores(tuned_analysis, ya, tuned_holdout)
+    lo, hi, boot_mean = paired_bootstrap(yh, s_frozen, s_tuned, subj_all[holdout_idx])
     results = pl.DataFrame([
         {"representation": f"frozen @{MAX_LENGTH} (matched baseline)",
-         "holdout_auroc": round(_probe_auroc(frozen["analysis"], ya, frozen["holdout"], yh), 4)},
+         "holdout_auroc": round(float(roc_auc_score(yh, s_frozen)), 4)},
         {"representation": f"supcon fine-tuned @{MAX_LENGTH}",
-         "holdout_auroc": round(_probe_auroc(tuned_analysis, ya, tuned_holdout, yh), 4)},
+         "holdout_auroc": round(float(roc_auc_score(yh, s_tuned)), 4)},
     ])
 
     # Did fine-tuning make the confound MORE decodable? The plan's predicted
@@ -276,22 +314,30 @@ def run_stage5(cfg, meta, analysis_idx, holdout_idx, gate, force=False) -> str:
     frozen_auroc = float(results["holdout_auroc"][0])
     tuned_auroc = float(results["holdout_auroc"][1])
     delta = tuned_auroc - frozen_auroc
-    stage1_std = 0.023   # fold-level dispersion of the stage-1 reference model
 
-    if delta <= stage1_std:
+    # The CI, not the point estimate, decides. A delta whose interval straddles
+    # zero is consistent with no effect however large it looks.
+    if lo <= 0 <= hi:
         verdict = (
             f"Fine-tuning changed holdout AUROC by {delta:+.3f} ({frozen_auroc:.3f} -> "
-            f"{tuned_auroc:.3f}), smaller than the stage-1 fold standard deviation "
-            f"({stage1_std:.3f}). **This is not a gain.** The outcome predicted in advance -- "
-            "that supervised contrastive fine-tuning ties or underperforms the regularized "
-            "linear baseline at this sample size -- is what happened, and it is therefore not "
-            "a post-hoc rationalization."
+            f"{tuned_auroc:.3f}), 95% CI [{lo:+.3f}, {hi:+.3f}] over 5000 bootstrap resamples "
+            "of the holdout. **The interval contains zero, so this is not a demonstrated "
+            "gain.** The outcome predicted in advance -- that supervised contrastive "
+            "fine-tuning ties or underperforms the regularized linear baseline at this sample "
+            "size -- is consistent with what happened."
+        )
+    elif lo > 0:
+        verdict = (
+            f"Fine-tuning improved holdout AUROC by {delta:+.3f} ({frozen_auroc:.3f} -> "
+            f"{tuned_auroc:.3f}), 95% CI [{lo:+.3f}, {hi:+.3f}], entirely above zero. "
+            "**This falsifies the prediction stated in advance.** Note the comparison is still "
+            "a single split of 362 transcripts, so the interval is the honest precision here."
         )
     else:
         verdict = (
-            f"Fine-tuning improved holdout AUROC by {delta:+.3f} ({frozen_auroc:.3f} -> "
-            f"{tuned_auroc:.3f}), exceeding the stage-1 fold standard deviation "
-            f"({stage1_std:.3f}). This falsifies the prediction stated in advance."
+            f"Fine-tuning REDUCED holdout AUROC by {delta:+.3f} ({frozen_auroc:.3f} -> "
+            f"{tuned_auroc:.3f}), 95% CI [{lo:+.3f}, {hi:+.3f}], entirely below zero. "
+            "Fine-tuning actively hurt."
         )
 
     confound = (
@@ -304,13 +350,18 @@ def run_stage5(cfg, meta, analysis_idx, holdout_idx, gate, force=False) -> str:
            "collapse onto the confound.")
     )
 
+    hit_cap = len(history) >= EPOCHS
     epoch_note = (
-        f"Selected epoch: **{selected_epoch}** of {len(history)} run. "
+        f"Selected epoch: **{selected_epoch}** of {len(history)} run "
+        f"(cap {EPOCHS}, patience {PATIENCE}). "
         + ("Epoch 0 means no epoch beat the frozen baseline on validation -- the objective "
            "never learned anything useful."
            if selected_epoch == 0 else
            "Epoch 1 being selected would indicate the objective is not learning; it was not."
            if selected_epoch == 1 else "")
+        + (" **Training stopped at the epoch cap with validation still improving, so this "
+           "is a statement about the budget, not the objective.**" if hit_cap else
+           " Early stopping bound before the cap, so the run is converged.")
     )
 
     return stage_section(
