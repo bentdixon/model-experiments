@@ -20,6 +20,7 @@ per-patient feature collection is either a ``(N, d)`` tensor (indexed row-wise)
 or a Python list of tensors; both index as ``feats[i]``.
 """
 import os
+import csv
 import json
 import random
 import hashlib
@@ -90,9 +91,26 @@ def dir_fingerprint(transcript_dir: str) -> str:
 # Two layouts are supported, matching the two featurizations:
 #   dense  -- one (N, d) tensor for the whole cohort (mean-pool scripts)
 #   ragged -- one (n_i, d) tensor per patient (attention-pool scripts)
-_REPO_ROOT = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
-)
+def _find_repo_root(start: str) -> str:
+    """Walk up from ``start`` to the directory containing the repo marker
+    (``pyproject.toml``). This anchors the on-disk caches and results to the
+    TRUE repo root no matter how deeply this module is nested (e.g. after the
+    scripts move under experiment-1/), so the 12 GB embedding cache is never
+    orphaned or rebuilt. Falls back to the parent of this file's directory --
+    the original behavior -- if no marker is found."""
+    d = os.path.dirname(os.path.abspath(start))
+    while True:
+        if os.path.exists(os.path.join(d, "pyproject.toml")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return os.path.normpath(
+                os.path.join(os.path.dirname(os.path.abspath(start)), os.pardir)
+            )
+        d = parent
+
+
+_REPO_ROOT = _find_repo_root(__file__)
 _CACHE_ROOT = os.path.join(_REPO_ROOT, "embeddings_cache")
 
 
@@ -101,13 +119,21 @@ def _model_slug(model_id: str) -> str:
     return model_id.replace("/", "--")
 
 
-def embedding_cache_dir(model_id: str, kind: str, max_length: int) -> str:
+def embedding_cache_dir(
+    model_id: str, kind: str, max_length: int, language: Optional[str] = None
+) -> str:
     """
-    Cache directory for one (model, featurization, max_length) combination.
-    ``kind`` names the featurization granularity, e.g. "transcript" for one
-    vector per patient or "utterance" for one vector per utterance.
+    Cache directory for one (model, featurization, max_length[, language])
+    combination. ``kind`` names the featurization granularity, e.g. "transcript"
+    for one vector per patient or "utterance" for one vector per utterance.
+    ``language`` (e.g. "en") restricts the cohort to one language; when set it is
+    appended as ``__lang-<code>`` so a language-filtered cache never collides
+    with the full-cohort cache. ``language=None`` reproduces the original path.
     """
-    return os.path.join(_CACHE_ROOT, f"{_model_slug(model_id)}__{kind}__len{max_length}")
+    name = f"{_model_slug(model_id)}__{kind}__len{max_length}"
+    if language:
+        name += f"__lang-{language}"
+    return os.path.join(_CACHE_ROOT, name)
 
 
 def _manifest_path(cache_dir: str) -> str:
@@ -135,6 +161,21 @@ def _write_manifest(cache_dir: str, config: dict, fingerprint: str, n_patients: 
         )
 
 
+def _configs_match(stored: Optional[dict], expected: dict) -> bool:
+    """
+    Compare cache configs treating an absent key as equivalent to a None value.
+    Adding an optional field (e.g. "language": None for the full cohort) must not
+    invalidate caches written before that field existed -- matching the documented
+    intent that language=None leaves existing caches unchanged. A non-None value
+    still has to match exactly (a full-cohort config never validates a "language":
+    "en" cache, and vice versa).
+    """
+    if stored is None:
+        return False
+    drop_none = lambda d: {k: v for k, v in d.items() if v is not None}
+    return drop_none(stored) == drop_none(expected)
+
+
 def load_dense_cache(
     cache_dir: str, config: dict, fingerprint: str
 ) -> Optional[Tuple[torch.Tensor, np.ndarray]]:
@@ -143,7 +184,7 @@ def load_dense_cache(
     data = os.path.join(cache_dir, "embeddings.pt")
     if (
         m is None
-        or m.get("config") != config
+        or not _configs_match(m.get("config"), config)
         or m.get("dir_fingerprint") != fingerprint
         or not os.path.exists(data)
     ):
@@ -171,7 +212,7 @@ def load_ragged_cache(
     m = _read_manifest(cache_dir)
     if (
         m is None
-        or m.get("config") != config
+        or not _configs_match(m.get("config"), config)
         or m.get("n_patients") != n_patients
         or m.get("dir_fingerprint") != fingerprint
         or not all(os.path.exists(_patient_path(cache_dir, i)) for i in range(n_patients))
@@ -220,10 +261,23 @@ def finalize_ragged_cache(
 class HFEmbedder:
     """
     Frozen Hugging Face base model used as a feature extractor. Turns a list of
-    strings into one vector each via masked mean-pooling over each string's real
-    (non-padding) tokens. Model-agnostic: any ``AutoModel`` backbone works.
+    strings into one vector each. Model-agnostic: any ``AutoModel`` backbone works.
 
-    The same method serves both featurizations: the mean-pool model passes one
+    ``pooling`` selects how a string's token hidden states collapse to one vector:
+      "mean"  -> masked mean over every real (non-padding) token (default; the
+                 original baseline).
+      "last"  -> the hidden state of the LAST real token. For a causal decoder
+                 this is the only position that has attended to the whole
+                 sequence, so it is the natural summary (Suganthan et al. 2025).
+      "lastk" -> mean of the final ``last_k`` real tokens (a small tail window;
+                 tests whether the tail carries more signal than the last token
+                 alone).
+    To make "last"/"lastk" indexing deterministic the tokenizer is forced to
+    right-padding, so the real tokens always occupy ``[0, length)`` and the last
+    real token sits at ``length - 1``. Mean-pooling is padding-side invariant, so
+    forcing right padding never changes existing mean caches.
+
+    The same method serves both featurizations: the transcript models pass one
     joined string per patient (so the whole batch is the cohort), the attention
     models pass one patient's utterances at a time.
 
@@ -236,13 +290,22 @@ class HFEmbedder:
     for frozen pooled embeddings.
     """
 
-    def __init__(self, model_id: str, device: str, max_length: int, load_mode: str = "bf16"):
+    def __init__(self, model_id: str, device: str, max_length: int,
+                 load_mode: str = "bf16", pooling: str = "mean", last_k: int = 16):
+        if pooling not in ("mean", "last", "lastk"):
+            raise ValueError(f"unknown pooling: {pooling!r} (expected mean/last/lastk)")
         self.device = device
         self.max_length = max_length
+        self.pooling = pooling
+        self.last_k = last_k
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        # Deterministic last-token indexing: real tokens fill [0, length), so the
+        # last real token is at length-1 and any padding sits harmlessly after it
+        # (a causal decoder's last real token never attends to later pad tokens).
+        self.tokenizer.padding_side = "right"
         # Many decoder tokenizers (e.g. Llama) ship without a pad token; padding=True
-        # batching needs one. Padding is masked out of the mean-pool, so reusing eos
-        # as pad does not affect the embeddings.
+        # batching needs one. Padding is masked / indexed out, so reusing eos as pad
+        # does not affect the embeddings.
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
@@ -287,10 +350,28 @@ class HFEmbedder:
 
         out = self.model(**enc)
         last = out.last_hidden_state                              # (B, seq, d)
-        mask = enc["attention_mask"].unsqueeze(-1).to(last.dtype) # (B, seq, 1)
-        summed = (last * mask).sum(dim=1)                         # (B, d)
-        counts = mask.sum(dim=1).clamp(min=1)                     # (B, 1)
-        return (summed / counts).float().cpu()
+        attn = enc["attention_mask"]                              # (B, seq)
+
+        if self.pooling == "mean":
+            mask = attn.unsqueeze(-1).to(last.dtype)              # (B, seq, 1)
+            summed = (last * mask).sum(dim=1)                     # (B, d)
+            counts = mask.sum(dim=1).clamp(min=1)                 # (B, 1)
+            return (summed / counts).float().cpu()
+
+        # right-padded, so real tokens occupy [0, length); length-1 is the last one
+        lengths = attn.sum(dim=1)                                 # (B,) real-token counts
+        if self.pooling == "last":
+            idx = (lengths - 1).clamp(min=0)                     # (B,)
+            gathered = last[torch.arange(last.shape[0]), idx]    # (B, d)
+            return gathered.float().cpu()
+
+        # "lastk": mean of the final k real tokens (k clamped to each row's length)
+        vecs = []
+        for b in range(last.shape[0]):
+            L = int(lengths[b].item())
+            k = min(self.last_k, max(L, 1))
+            vecs.append(last[b, L - k:L].mean(dim=0))
+        return torch.stack(vecs).float().cpu()
 
     @torch.no_grad()
     def embed(self, texts: List[str], batch_size: int) -> torch.Tensor:
@@ -323,21 +404,39 @@ class HFEmbedder:
 # Runtime args (model swap / loading)
 # ----------------------------------------------------------------------
 def parse_runtime_args(
-    default_model: str, default_extract_batch: int, default_gpu: int,
+    default_model: str,
+    default_extract_batch: int,
+    default_gpu: int,
+    default_max_length: int,
+    default_seed: int,
     default_patience: int = 5,
 ) -> argparse.Namespace:
     """
     Common CLI surface shared by every classifier script, so the frozen backbone
-    can be swapped per run without editing code. Defaults preserve each script's
-    original constants, so a no-arg run reproduces the prior behavior.
+    and key hyperparameters can be swapped per run without editing code.
+    Defaults preserve each script's original constants, so a no-arg run
+    reproduces the prior behavior.
 
       --model          HF model id for the frozen embedder.
       --load-mode      bf16 | 8bit | 4bit  (see HFEmbedder).
       --extract-batch  texts per forward pass during one-time extraction.
       --gpu            CUDA device index.
+      --max-length     token truncation limit (per utterance or per transcript,
+                       matching the script's featurization). Selects its own
+                       embedding cache and results subdirectory.
+      --seed           split + training seed. Caches are seed-independent, so
+                       extra seeds only pay for head training.
+      --language       restrict the cohort to one language (e.g. "en"); omit for
+                       all languages. Selects its own embedding cache
+                       (__lang-<code>) and results tree (results_<code>/).
       --patience       early-stop after this many epochs without train-loss
                        improvement (0 disables; see train_head).
     """
+    try:
+        from labl.data.langs import Language
+        lang_choices = [l.name for l in Language]
+    except Exception:
+        lang_choices = None
     p = argparse.ArgumentParser()
     p.add_argument("--model", default=default_model,
                    help="HF model id for the frozen embedder")
@@ -347,6 +446,13 @@ def parse_runtime_args(
                    help="texts per forward pass during embedding extraction")
     p.add_argument("--gpu", type=int, default=default_gpu,
                    help="CUDA device index")
+    p.add_argument("--max-length", type=int, default=default_max_length,
+                   help="token truncation limit for the script's featurization")
+    p.add_argument("--seed", type=int, default=default_seed,
+                   help="split + training seed")
+    p.add_argument("--language", default=None, choices=lang_choices,
+                   help="restrict cohort to one language code (e.g. 'en'); "
+                        "omit for all languages")
     p.add_argument("--patience", type=int, default=default_patience,
                    help="early-stop after this many epochs without train-loss "
                         "improvement (0 disables)")
@@ -725,14 +831,148 @@ def plot_metrics_bar(m_default: dict, m_tuned: dict, out_path: str) -> None:
 # ----------------------------------------------------------------------
 # Saving
 # ----------------------------------------------------------------------
-def results_dir(model_id: str, model_name: str) -> str:
+def _results_root(language: Optional[str] = None) -> str:
+    """Top-level results directory; a language filter gets its own tree
+    (``results_<code>``) so it never overwrites the full-cohort results."""
+    return "results" if not language else f"results_{language}"
+
+
+def results_dir(
+    model_id: str, model_name: str, max_length: int, seed: int,
+    language: Optional[str] = None,
+) -> str:
     """
-    Output directory for one (model, classifier variant) combination, e.g.
-    results/google--gemma-4-E2B/mean_pool. Keeping the model id in the path
-    means runs with different models never overwrite each other's results;
-    anchored to the repo root so the location does not depend on the CWD.
+    Output directory for one (model, classifier variant, max_length, seed) run,
+    e.g. results/google--gemma-4-E2B/mean_pool/len8192_seed42. Keying the path
+    by the full run config means hyperparameter variations never overwrite each
+    other's results; anchored to the repo root so the location does not depend
+    on the CWD. A ``language`` filter routes the run under ``results_<code>/`` so
+    English-only and full-cohort sweeps stay separate (the summary CSV, derived
+    two levels up from this path, follows automatically).
     """
-    return os.path.join(_REPO_ROOT, "results", _model_slug(model_id), model_name)
+    return os.path.join(
+        _REPO_ROOT, _results_root(language), _model_slug(model_id), model_name,
+        f"len{max_length}_seed{seed}",
+    )
+
+
+# Canonical row order for the per-model summary CSV. Methodologies not listed
+# here (e.g. future variants) sort after these, alphabetically.
+METHOD_ORDER = [
+    "mean_pool",
+    "mean_pool_ffn",
+    "last_token",
+    "last_token_dropout",
+    "last_k",
+    "attention_pool",
+    "attention_pool_multihead",
+    "attention_pool_ffn",
+    "attention_pool_multihead_ffn",
+]
+
+# One flat row per (methodology, max_length, seed) run. "default" = fixed 0.5
+# cutoff, "tuned" = the train-derived threshold; AUROC/AUPRC are threshold-free
+# so appear once.
+SUMMARY_FIELDS = [
+    "methodology", "max_length", "seed",
+    "auroc",
+    "auprc_chr", "auprc_chr_baseline",
+    "auprc_hc", "auprc_hc_baseline",
+    "accuracy_default",
+    "chr_precision_default", "chr_recall_default", "chr_f1_default",
+    "hc_precision_default", "hc_recall_default", "hc_f1_default",
+    "threshold_tuned", "threshold_criterion",
+    "accuracy_tuned",
+    "chr_precision_tuned", "chr_recall_tuned", "chr_f1_tuned",
+    "hc_precision_tuned", "hc_recall_tuned", "hc_f1_tuned",
+    "n_train", "n_test",
+]
+
+
+def summary_csv_path(model_id: str, language: Optional[str] = None) -> str:
+    """Per-model summary CSV, sitting above the per-methodology subdirectories."""
+    return os.path.join(
+        _REPO_ROOT, _results_root(language), _model_slug(model_id), "summary.csv"
+    )
+
+
+def _summary_row(
+    methodology: str,
+    config: dict,
+    m_default: dict,
+    m_tuned: dict,
+    n_train: int,
+    n_test: int,
+    criterion: str,
+) -> dict:
+    def cls(m, c, k):
+        return f"{m['per_class'][c][k]:.4f}"
+
+    return {
+        "methodology": methodology,
+        "max_length": str(config.get("max_length", "")),
+        "seed": str(config.get("seed", "")),
+        "auroc": f"{m_default['auroc']:.4f}",
+        "auprc_chr": f"{m_default['auprc']['CHR']['score']:.4f}",
+        "auprc_chr_baseline": f"{m_default['auprc']['CHR']['baseline']:.4f}",
+        "auprc_hc": f"{m_default['auprc']['HC']['score']:.4f}",
+        "auprc_hc_baseline": f"{m_default['auprc']['HC']['baseline']:.4f}",
+        "accuracy_default": f"{m_default['accuracy']:.4f}",
+        "chr_precision_default": cls(m_default, "CHR", "precision"),
+        "chr_recall_default": cls(m_default, "CHR", "recall"),
+        "chr_f1_default": cls(m_default, "CHR", "f1"),
+        "hc_precision_default": cls(m_default, "HC", "precision"),
+        "hc_recall_default": cls(m_default, "HC", "recall"),
+        "hc_f1_default": cls(m_default, "HC", "f1"),
+        "threshold_tuned": f"{m_tuned['threshold']:.3f}",
+        "threshold_criterion": criterion,
+        "accuracy_tuned": f"{m_tuned['accuracy']:.4f}",
+        "chr_precision_tuned": cls(m_tuned, "CHR", "precision"),
+        "chr_recall_tuned": cls(m_tuned, "CHR", "recall"),
+        "chr_f1_tuned": cls(m_tuned, "CHR", "f1"),
+        "hc_precision_tuned": cls(m_tuned, "HC", "precision"),
+        "hc_recall_tuned": cls(m_tuned, "HC", "recall"),
+        "hc_f1_tuned": cls(m_tuned, "HC", "f1"),
+        "n_train": str(n_train),
+        "n_test": str(n_test),
+    }
+
+
+def update_summary_csv(csv_path: str, row: dict) -> None:
+    """
+    Upsert one run's row into the per-model summary CSV, keyed by
+    (methodology, max_length, seed), so the file fills up row-by-row across
+    individual runs and ends complete after a run-everything sweep. Rows keep
+    METHOD_ORDER ordering (then max_length, then seed) regardless of the order
+    the runs happened in.
+    """
+    def key(r: dict):
+        return (r["methodology"], r.get("max_length", ""), r.get("seed", ""))
+
+    rows = {}
+    if os.path.exists(csv_path):
+        with open(csv_path, newline="") as f:
+            for existing in csv.DictReader(f):
+                rows[key(existing)] = existing
+    rows[key(row)] = row
+
+    def order(k):
+        name, max_length, seed = k
+        try:
+            m = (0, METHOD_ORDER.index(name))
+        except ValueError:
+            m = (1, name)
+        def num(s):
+            return int(s) if str(s).isdigit() else -1
+        return (m, num(max_length), num(seed))
+
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for k in sorted(rows, key=order):
+            # tolerate rows written by an older schema
+            writer.writerow({fld: rows[k].get(fld, "") for fld in SUMMARY_FIELDS})
 
 
 def _json_default(o):
@@ -765,6 +1005,10 @@ def save_results(
       accuracy_curve.png-- train/test accuracy vs epoch
       metrics_bar.png   -- final test performance bars
 
+    Also upserts this run's (methodology, max_length, seed) row into the
+    per-model summary CSV (results/<model>/summary.csv), so single runs fill
+    it incrementally and a full sweep fills every row.
+
     ``config`` must contain only model id / hyperparameters / class counts —
     never the transcript path or filenames — so nothing sensitive is written to
     a committable file.
@@ -789,4 +1033,14 @@ def save_results(
     plot_loss(history, os.path.join(out_dir, "loss_curve.png"))
     plot_accuracy(history, os.path.join(out_dir, "accuracy_curve.png"))
     plot_metrics_bar(m_default, m_tuned, os.path.join(out_dir, "metrics_bar.png"))
+
+    # out_dir is results/<model>/<methodology>/len<λ>_seed<σ>; the per-model
+    # summary sits at results/<model>/summary.csv, two levels up
+    summary_path = os.path.join(os.path.dirname(os.path.dirname(out_dir)), "summary.csv")
+    update_summary_csv(
+        summary_path,
+        _summary_row(model_name, config, m_default, m_tuned, n_train, n_test, criterion),
+    )
+
     print(f"saved results to {out_dir}/")
+    print(f"updated summary at {summary_path}")

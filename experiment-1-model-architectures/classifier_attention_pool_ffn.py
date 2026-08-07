@@ -75,6 +75,7 @@ PATIENCE = 5               # early-stop after this many epochs without train-los
 TEST_SIZE = 0.20
 SEED = 42
 SESSION = "session001"     # only use baseline-session transcripts (one per patient)
+LANGUAGE = None            # optional language filter (e.g. "en"); None = all languages
 
 # Threshold tuning: how to pick the CHR/HC decision cutoff from TRAIN probs.
 #   "f1"               -> maximize CHR F1 (balanced precision/recall on CHR)
@@ -92,7 +93,7 @@ if not TRANSCRIPT_DIR:
 # Keyed by model / featurization / max_length so other models and scripts
 # never share or invalidate this cache; anchored to the repo, not the CWD.
 # The other utterance-level scripts use the same key, so they share one cache.
-CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
+CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH, LANGUAGE)
 
 
 # ----------------------------------------------------------------------
@@ -100,7 +101,7 @@ CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
 # ----------------------------------------------------------------------
 def cache_config() -> dict:
     return {"model_id": MODEL_ID, "load_mode": LOAD_MODE, "max_length": MAX_LENGTH,
-            "pooling": "masked_mean", "session": SESSION}
+            "pooling": "masked_mean", "session": SESSION, "language": LANGUAGE}
 
 
 def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
@@ -111,6 +112,8 @@ def build_cache(device: str) -> Tuple[List[torch.Tensor], np.ndarray]:
     for t in Transcript.list_transcripts():
         # guard against non-baseline sessions
         if t.session != SESSION:
+            continue
+        if LANGUAGE and t.language.name != LANGUAGE:
             continue
         utterances = [line.text for line in t.participant_lines if line.text.strip()]
         if not utterances:
@@ -189,13 +192,15 @@ class AttentionPoolFFNHead(nn.Module):
 # Main
 # ----------------------------------------------------------------------
 def main():
-    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, PATIENCE, CACHE_DIR
-    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, PATIENCE)
-    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, PATIENCE = (
-        args.model, args.load_mode, args.extract_batch, args.gpu, args.patience
+    global MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, LANGUAGE, PATIENCE, CACHE_DIR
+    args = parse_runtime_args(MODEL_ID, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, PATIENCE)
+    MODEL_ID, LOAD_MODE, EXTRACT_BATCH, GPU, MAX_LENGTH, SEED, PATIENCE = (
+        args.model, args.load_mode, args.extract_batch, args.gpu,
+        args.max_length, args.seed, args.patience,
     )
-    # model may have changed via --model, so recompute the per-model cache dir
-    CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH)
+    LANGUAGE = args.language
+    # model / max_length may have changed via CLI, so recompute the cache dir
+    CACHE_DIR = embedding_cache_dir(MODEL_ID, "utterance", MAX_LENGTH, LANGUAGE)
 
     set_seed(SEED)
     os.environ['CUDA_VISIBLE_DEVICES'] = str(GPU)
@@ -245,7 +250,8 @@ def main():
         "n_hc": n_hc,
     }
     save_results(
-        results_dir(MODEL_ID, "attention_pool_ffn"), model_name="attention_pool_ffn",
+        results_dir(MODEL_ID, "attention_pool_ffn", MAX_LENGTH, SEED, LANGUAGE),
+        model_name="attention_pool_ffn",
         config=config, history=history, m_default=m_default, m_tuned=m_tuned,
         n_train=len(train_idx), n_test=len(test_idx), criterion=THRESHOLD_CRITERION,
     )
