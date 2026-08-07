@@ -23,8 +23,17 @@ import polars as pl
 import torch
 import yaml
 
+def _find_repo_root(start: Path) -> Path:
+    """Walk up to the directory holding the repo marker (pyproject.toml), so the
+    experiment can be nested at any depth without breaking its imports."""
+    for d in [start, *start.parents]:
+        if (d / "pyproject.toml").exists():
+            return d
+    raise RuntimeError(f"no pyproject.toml above {start}")
+
+
 EXP_DIR = Path(__file__).resolve().parents[1]
-REPO_ROOT = EXP_DIR.parents[1]
+REPO_ROOT = _find_repo_root(EXP_DIR)
 CACHE_ROOT = EXP_DIR / "cache"
 
 # The frozen embedder and the source fingerprint are shared with experiment-1 so

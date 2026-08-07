@@ -11,4 +11,7 @@ from dotenv import load_dotenv
 EXP_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EXP_DIR))
 
-load_dotenv(EXP_DIR.parents[1] / ".env")
+# Repo root located by marker rather than by depth, so moving this experiment
+# does not silently point .env lookup at the wrong directory.
+REPO_ROOT = next(d for d in [EXP_DIR, *EXP_DIR.parents] if (d / "pyproject.toml").exists())
+load_dotenv(REPO_ROOT / ".env")
