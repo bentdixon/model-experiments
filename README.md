@@ -23,3 +23,8 @@ All variants share one **frozen** Hugging Face base model as a feature extractor
 
 `classifier_attention_pool_multihead_ffn.py`: Multi-head attention pooling with the same small feed-forward layer before the final logit
 
+Notes for later: try a simple fine-tuned network instead
+
+Could also finetune additional encoder-decoder layers with MLM, segment prediction / ordering tasks, etc. 
+
+Finetune with contrastive learning?
