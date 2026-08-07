@@ -1,0 +1,58 @@
+# Ceiling-diagnosis configuration.
+#
+# Every stage reads this file. Changing anything under `cohort` or `encoder`
+# invalidates the embedding cache; changing anything under `cv` or `holdout`
+# invalidates the fold cache. Both are keyed by their own config so a stale
+# cache can never be silently reused.
+
+cohort:
+  # TRANSCRIPT_DIR is read from the environment (.env); it already points at the
+  # `open` interview subtree, so interview_type is constant by construction and
+  # the stage-2 interview_type probe is reported as degenerate rather than run.
+  session: session001        # baseline session only
+  drop_unknown_group: true   # ClinicalGroup.UNKNOWN is not a label
+  drop_unknown_language: true
+
+encoder:
+  model_id: google/gemma-4-E2B
+  load_mode: bf16
+  transcript_max_length: 8192   # whole-transcript view
+  utterance_max_length: 512     # per-utterance view
+  extract_batch: 8
+
+views:
+  # Two label-free aggregations of the same frozen encoder.
+  #   transcript     -- masked mean over the whole concatenated transcript
+  #   utterance_mean -- embed each utterance, then unweighted mean over utterances
+  # The repo's attention pooling is trained against labels and therefore cannot
+  # supply a fixed matrix for a frozen-encoder diagnostic.
+  - transcript
+  - utterance_mean
+
+cv:
+  n_splits: 5
+  n_repeats: 5
+  seed: 42
+
+holdout:
+  # Carved at the SUBJECT level before stage 1 and untouched by stages 1-4, so a
+  # stage-5 number measured on it is not contaminated by model selection.
+  frac: 0.20
+  seed: 20260807
+  stratify: [label, site]
+
+stage4_encoders:
+  # Span the axes that matter: multilingual contrastive at two context budgets,
+  # and a different LLM scale. The stage-1 reference is added automatically as
+  # the fourth point of comparison.
+  #
+  # `Alibaba-NLP/gte-multilingual-base` was the obvious third multilingual entry
+  # but requires trust_remote_code=True, i.e. executing code from the Hub inside
+  # this environment. bge-m3 covers the same axis on a standard XLM-R
+  # architecture and, at 8192 positions, without e5-large's 512-token handicap.
+  - model_id: intfloat/multilingual-e5-large
+    load_mode: bf16
+  - model_id: BAAI/bge-m3
+    load_mode: bf16
+  - model_id: google/gemma-4-E4B
+    load_mode: bf16

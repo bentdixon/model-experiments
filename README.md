@@ -17,6 +17,7 @@ All variants share one **frozen** Hugging Face base model as a feature extractor
 Work is organized into **experiment** directories:
 
 - **`experiment-1-model-architectures/`** — the frozen-backbone architecture sweep (below). All classifier scripts, the shared machinery (`shared/utils.py`), the sweep driver (`run_all.py`), and the aggregator (`compare_results.py`) live here. An `english/` subfolder re-runs the same sweep on the English-only subcohort.
+- **`experiments/ceiling-diagnosis/`** — a diagnostic sequence establishing *which* constraint binds performance (classifier capacity, representation geometry, sample size, or confounding by site / language / length) before effort is spent on any of them. Subject-grouped repeated CV, gated stage by stage. See its own README.
 - **`experiment-2-predict-beyond-baseline/`** — design only: train on baseline transcripts, test on later sessions.
 - **`experiment-3-finetune-model/`** — design only: causal and bidirectional fine-tuning.
 
